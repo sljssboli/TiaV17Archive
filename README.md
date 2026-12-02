@@ -1,5 +1,7 @@
 # TIA Portal V17 Archive
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** 实现。
 
 一套可在现场运行的串行归档工具：**多版本（V14–V19）逐程序串行归档、按规则分目录、定时自动备份、未完成前台提醒并可自动补备、生成工程修改记录**，全程不保存、不关闭用户的工程与 TIA。
@@ -63,4 +65,6 @@ dotnet build .\TiaV17Archive.sln
 
 ## 许可
 
-仓库未附带开源许可证；如需开源请先补充 `LICENSE`。
+本项目基于 [MIT License](LICENSE) 开源，Copyright (c) 2026 sljssboli。
+
+> 注意：本工具通过 Siemens Openness API 操作 TIA Portal，使用与分发需遵守西门子相应的许可协议；本仓库不包含任何西门子程序集。
