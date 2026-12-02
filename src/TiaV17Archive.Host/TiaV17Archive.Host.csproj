@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <RootNamespace>TiaV17Archive.Host</RootNamespace>
+    <AssemblyName>TiaV17Archive.Host</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <ProjectReference Include="..\TiaV17Archive.Core\TiaV17Archive.Core.csproj" />
+  </ItemGroup>
+
+  <!-- 不引用任何西门子程序集：全部通过反射调用，避免强名称版本绑定问题。 -->
+
+</Project>

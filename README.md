@@ -1,0 +1,66 @@
+# TIA Portal V17 Archive
+
+TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** 实现。
+
+一套可在现场运行的串行归档工具：**多版本（V14–V19）逐程序串行归档、按规则分目录、定时自动备份、未完成前台提醒并可自动补备、生成工程修改记录**，全程不保存、不关闭用户的工程与 TIA。
+
+## 项目结构
+
+| 目录 | 类型 | 作用 |
+|---|---|---|
+| [`src/TiaV17Archive.Core`](src/TiaV17Archive.Core) | 类库 | 全部业务逻辑，**不引用任何西门子程序集** |
+| [`src/TiaV17Archive.Host`](src/TiaV17Archive.Host) | 类库 | 子 AppDomain 内用反射调用 Openness（多版本隔离） |
+| [`src/TiaV17Archive.Console`](src/TiaV17Archive.Console) | 控制台 | 命令行归档与诊断（`--versions` / `--probe-attach` / `--register-openness`） |
+| [`src/TiaV17Archive.Tray`](src/TiaV17Archive.Tray) | 托盘 | 常驻、菜单、定时、提醒、设置界面 |
+| [`docs`](docs) | 文档 | 需求、设计、计划、变更记录、成果汇总 |
+
+## 能力概览
+
+- **安全归档**：不保存、不关闭工程与 TIA；存在未保存修改时拒绝归档；归零后二次确认
+- **倒计时确认**：默认 60 秒，可取消或立即归档；倒计时中工程变脏自动中止
+- **版本隔离**：每个 TIA 主版本独立 AppDomain + 反射，V14–V19 通用
+- **串行归档**：按版本升序、实例逐个执行
+- **目录规则**：`pathContains` / `nameStartsWith` / `regex` / `always`，支持 `{ProjectName}` 占位符并可界面编辑
+- **定时备份**：默认每天 00:00，可配置时刻与周期
+- **未完成提醒 + 自动补备**：前台窗口提醒保存，后台轮询检测到保存后立即补备未完成工程
+- **修改记录**：`logs\ProjectHistory\<工程名>.csv` 记录时间、事件、修改者、归档文件等
+
+## 构建
+
+环境：.NET Framework 4.8 目标框架、x64；推荐 .NET SDK 8。
+
+```powershell
+dotnet build .\TiaV17Archive.sln
+```
+
+产物目录：`src\TiaV17Archive.Tray\bin\Debug\net48\`（其中 `TiaV17Archive.Host.dll` 必须一并部署）。
+
+## 部署与使用
+
+1. 复制整个输出目录（含 `TiaV17Archive.Host.dll`）到现场机器。
+2. 首次部署建议以管理员执行一次 `TiaV17Archive.Console.exe --register-openness`，输入 `YES` 完成 Openness 白名单登记（消除每次启动的授权弹窗）。
+3. 启动 `TiaV17Archive.Tray.exe`，通过托盘右键菜单操作：立即备份、定时备份设置、归档目录设置等。
+
+## 文档
+
+| 编号 | 文档 |
+|---|---|
+| 00 | [文档索引](docs/00-文档索引.md) |
+| 01 | [需求追溯矩阵](docs/01-需求追溯矩阵.md) |
+| 02 | [详细设计（现状版）](docs/02-详细设计-现状版.md) |
+| 03 | [待开发需求与方案](docs/03-待开发需求与方案.md) |
+| 04 | [开发计划](docs/04-开发计划.md) |
+| 05 | [变更记录](docs/05-变更记录.md) |
+| 06 | [成果汇总](docs/06-成果汇总.md) |
+
+需求基线见仓库根目录 `TIA Portal V17 项目自动归档工具（Openness C# 实现）-修订版.md`（只读）。
+
+## 环境依赖
+
+- 已安装 TIA Portal（V14–V19 任一版本）及其 Openness 组件
+- .NET Framework 4.8 运行时（Windows）
+- 首次使用需完成 Openness 白名单登记与授权
+
+## 许可
+
+仓库未附带开源许可证；如需开源请先补充 `LICENSE`。

@@ -1,0 +1,38 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+*.log
+
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.userprefs
+
+# NuGet
+*.nupkg
+packages/
+*.nuget.props
+*.nuget.targets
+
+# Test / coverage
+TestResults/
+*.trx
+*.coverage
+coverlet/
+
+# Runtime state produced by the tool itself
+archive-state.json
+archive-targets.json
+*.zap17
+*.zap19
+
+# OS misc
+Thumbs.db
+desktop.ini
+.DS_Store

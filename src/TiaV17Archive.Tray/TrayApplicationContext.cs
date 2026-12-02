@@ -1,0 +1,658 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using TiaV17Archive.Core;
+
+namespace TiaV17Archive.Tray
+{
+    /// <summary>
+    /// 托盘常驻（需求文档 §6/§7/§8 + 追加需求）：
+    /// 手动 / 定时 / 未完成补备共用同一归档任务状态；未完成时弹提醒并后台检测保存。
+    /// </summary>
+    internal sealed class TrayApplicationContext : ApplicationContext
+    {
+        private readonly AppSettings _settings;
+        private readonly Logger _log;
+        private readonly AlertSink _alerts;
+        private readonly ArchiveTargetResolver _targets;
+        private readonly ArchiveStateStore _state;
+        private readonly ProjectHistoryStore _history;
+        private readonly TiaArchiveService _service;
+        private PreparingForm _preparingForm;
+        private readonly Form _uiControl;
+        private readonly NotifyIcon _notifyIcon;
+        private readonly System.Timers.Timer _scanTimer;
+        private readonly System.Timers.Timer _scheduleTimer;
+        private readonly System.Windows.Forms.Timer _pendingTimer;
+        private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
+        private readonly object _taskGate = new object();
+        private Task _runningTask;
+
+        private PendingBackupForm _pendingForm;
+        private List<PendingProjectInfo> _pendingProjects = new List<PendingProjectInfo>();
+        private DateTime _lastPendingAttempt = DateTime.MinValue;
+        private int _pendingBusy;
+
+        public TrayApplicationContext(AppSettings settings, Logger log, AlertSink alerts)
+        {
+            _settings = settings;
+            _log = log;
+            _alerts = alerts;
+
+            // 隐藏窗体，仅用于给后台线程提供 Invoke 句柄。
+            _uiControl = new Form
+            {
+                ShowInTaskbar = false,
+                WindowState = FormWindowState.Minimized,
+                Visible = false,
+                Text = "TIA 自动归档"
+            };
+            IntPtr handle = _uiControl.Handle;
+            GC.KeepAlive(handle);
+
+            string targetsPath = ArchiveTargetsConfig.ResolveFilePath(AppDomain.CurrentDomain.BaseDirectory);
+            _targets = new ArchiveTargetResolver(targetsPath, settings.BackupRoot, log);
+            _state = new ArchiveStateStore(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "archive-state.json"));
+            _history = new ProjectHistoryStore(Path.GetDirectoryName(log.CurrentLogFilePath), log);
+
+            _log.Info(string.Format("归档目录配置：{0}，默认目录 {1}，规则 {2} 条，按工程名分目录={3}",
+                targetsPath, _targets.Config.Default,
+                _targets.Config.Rules == null ? 0 : _targets.Config.Rules.Count,
+                _targets.Config.IsAutoFolderEnabled));
+
+            _service = new TiaArchiveService(settings, _targets, log, alerts,
+                new WinFormsCountdown(_uiControl, log, ClosePreparing),
+                new WinFormsArchiveProgress(_uiControl),
+                _state, _history);
+
+            // 后台预热 Openness 宿主，避免第一次点击时等待数秒。
+            Task.Run(() => _service.WarmUpHosts());
+
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("立即备份", null, (s, e) => StartRound("手动", false));
+            menu.Items.Add("定时备份设置…", null, (s, e) => OpenScheduleSettings());
+            menu.Items.Add("归档目录设置…", null, (s, e) => OpenTargetsSettings());
+            menu.Items.Add("查看修改记录", null, (s, e) => OpenHistoryFolder());
+            menu.Items.Add("打开备份目录", null, (s, e) => OpenPath(_targets.Config.Default, false));
+            menu.Items.Add("查看日志", null, (s, e) => OpenPath(_log.CurrentLogFilePath, true));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出", null, (s, e) => ExitThread());
+
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = SystemIcons.Application,
+                Text = "TIA 工程自动归档",
+                Visible = true,
+                ContextMenuStrip = menu
+            };
+            _notifyIcon.DoubleClick += (s, e) => StartRound("手动", false);
+
+            _alerts.Alert += ShowBalloon;
+            _log.WriteFailed += message => ShowBalloon("日志写入失败：" + message);
+
+            _scanTimer = new System.Timers.Timer(Math.Max(1, settings.ScanIntervalMinute) * 60000.0) { AutoReset = true };
+            _scanTimer.Elapsed += (s, e) => StartRound("定时扫描", true);
+            _scanTimer.Start();
+
+            _scheduleTimer = new System.Timers.Timer(30000) { AutoReset = true };
+            _scheduleTimer.Elapsed += (s, e) => CheckSchedule();
+            _scheduleTimer.Start();
+
+            _pendingTimer = new System.Windows.Forms.Timer
+            {
+                Interval = Math.Max(10, settings.PendingPollSeconds) * 1000
+            };
+            _pendingTimer.Tick += (s, e) => PollPending();
+
+            _log.Info(string.Format(
+                "托盘程序已启动：扫描周期 {0} 分钟，倒计时 {1} 秒，备份目录 {2}",
+                settings.ScanIntervalMinute, settings.CountdownSeconds, settings.BackupRoot));
+
+            TimeSpan tod;
+            if (settings.ScheduleEnabled && settings.TryGetScheduleTimeOfDay(out tod))
+            {
+                DateTime next = SchedulePlanner.NextAnchor(DateTime.Now, tod, settings.ScheduleCycleHours);
+                _log.Info(string.Format("定时备份已启用：{0:yyyy-MM-dd HH:mm} 触发，周期 {1} 小时，仅修改后备份={2}",
+                    next, settings.ScheduleCycleHours, settings.OnlyBackupWhenModified));
+            }
+            else
+            {
+                _log.Info("定时备份未启用");
+            }
+
+            ShowBalloon("TIA 自动归档已启动");
+        }
+
+        private void CheckSchedule()
+        {
+            try
+            {
+                if (_shutdown.IsCancellationRequested || !_settings.ScheduleEnabled)
+                {
+                    return;
+                }
+
+                TimeSpan tod;
+                if (!_settings.TryGetScheduleTimeOfDay(out tod))
+                {
+                    return;
+                }
+
+                DateTime now = DateTime.Now;
+                DateTime? lastRoundLocal = _state.LastScheduledRoundUtc.HasValue
+                    ? _state.LastScheduledRoundUtc.Value.ToLocalTime()
+                    : (DateTime?)null;
+
+                if (!SchedulePlanner.IsDue(now, tod, _settings.ScheduleCycleHours, lastRoundLocal))
+                {
+                    return;
+                }
+
+                if (IsRoundBusy())
+                {
+                    return;
+                }
+
+                DateTime anchor = SchedulePlanner.LatestAnchor(now, tod, _settings.ScheduleCycleHours);
+                _log.Info("定时备份触发：周期锚点 " + anchor.ToString("yyyy-MM-dd HH:mm"));
+
+                DateTime cycleStartUtc = anchor.ToUniversalTime();
+                StartRound("定时", true, cycleStartUtc, summary =>
+                {
+                    _state.MarkScheduledRound(DateTime.UtcNow);
+                    HandlePending(summary == null ? null : summary.Pending);
+                });
+            }
+            catch (Exception ex)
+            {
+                _log.Error("定时检查异常", ex);
+            }
+        }
+
+        private bool IsRoundBusy()
+        {
+            lock (_taskGate)
+            {
+                return _runningTask != null && !_runningTask.IsCompleted;
+            }
+        }
+
+        private void StartRound(string trigger, bool scheduled)
+        {
+            // 定时/扫描轮次按周期跳过已备份工程；手动轮次不受周期限制。
+            DateTime? cycleStart = scheduled ? CurrentCycleStartUtc() : null;
+            StartRound(trigger, scheduled, cycleStart,
+                summary => HandlePending(summary == null ? null : summary.Pending), null);
+        }
+
+        private DateTime? CurrentCycleStartUtc()
+        {
+            TimeSpan tod;
+            if (!_settings.ScheduleEnabled || !_settings.TryGetScheduleTimeOfDay(out tod))
+            {
+                return null;
+            }
+
+            return SchedulePlanner.LatestAnchor(DateTime.Now, tod, _settings.ScheduleCycleHours).ToUniversalTime();
+        }
+
+        private void StartRound(string trigger, bool scheduled, DateTime? cycleStartUtc,
+            Action<ArchiveRoundSummary> onFinished, List<PendingProjectInfo> onlyProjects = null)
+        {
+            lock (_taskGate)
+            {
+                if (_shutdown.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (_runningTask != null && !_runningTask.IsCompleted)
+                {
+                    _log.Warn("收到" + trigger + "归档触发，但上一轮归档尚未结束，本次忽略");
+                    ShowBalloon("上一轮归档尚未结束，本次触发已忽略");
+                    return;
+                }
+
+                _log.Info("收到" + trigger + "归档触发");
+
+                ShowPreparing();
+
+                var options = new ArchiveRoundOptions
+                {
+                    Trigger = trigger,
+                    CycleStartUtc = cycleStartUtc,
+                    SkipAlreadyBackedUpInCycle = cycleStartUtc.HasValue,
+                    OnlyBackupWhenModified = _settings.OnlyBackupWhenModified,
+                    OnlyProjectPaths = onlyProjects == null
+                        ? null
+                        : onlyProjects.Where(p => p != null && !string.IsNullOrEmpty(p.ProjectPath))
+                                      .Select(p => p.ProjectPath)
+                                      .ToList()
+                };
+
+                _runningTask = Task.Run(() => ExecuteRound(options, onFinished));
+            }
+        }
+
+        private void ExecuteRound(ArchiveRoundOptions options, Action<ArchiveRoundSummary> onFinished)
+        {
+            try
+            {
+                ArchiveRoundSummary summary = _service.RunRound(options, _shutdown.Token);
+
+                if (summary == null)
+                {
+                    ShowBalloon("归档被忽略：上一轮尚未结束");
+                    return;
+                }
+
+                string text = string.Format("归档 {0}，跳过 {1}，失败 {2}，取消 {3}",
+                    summary.ArchivedCount, summary.SkippedCount, summary.FailedCount, summary.CancelledCount);
+
+                _log.Info("本轮结果：" + text);
+                ShowBalloon("本轮归档结束：" + text);
+
+                if (onFinished != null)
+                {
+                    try { onFinished(summary); } catch (Exception ex) { _log.Error("收尾处理异常", ex); }
+                }
+                else
+                {
+                    HandlePending(summary.Pending);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _log.Warn("归档任务已取消");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("归档任务异常", ex);
+                ShowBalloon("归档任务异常：" + ex.Message);
+            }
+            finally
+            {
+                ClosePreparing();
+            }
+        }
+
+        private void ShowPreparing()
+        {
+            try
+            {
+                _uiControl.BeginInvoke((Action)(() =>
+                {
+                    if (_shutdown.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (_preparingForm == null || _preparingForm.IsDisposed)
+                    {
+                        _preparingForm = new PreparingForm("正在准备归档");
+                    }
+
+                    _preparingForm.BringToForeground();
+                }));
+            }
+            catch
+            {
+            }
+        }
+
+        private void ClosePreparing()
+        {
+            try
+            {
+                _uiControl.BeginInvoke((Action)(() =>
+                {
+                    if (_preparingForm != null && !_preparingForm.IsDisposed)
+                    {
+                        _preparingForm.Close();
+                        _preparingForm.Dispose();
+                        _preparingForm = null;
+                    }
+                }));
+            }
+            catch
+            {
+            }
+        }
+
+        private void HandlePending(List<PendingProjectInfo> pending)
+        {
+            var filtered = new List<PendingProjectInfo>();
+            if (pending != null)
+            {
+                foreach (PendingProjectInfo item in pending)
+                {
+                    if (item != null && !string.IsNullOrEmpty(item.ProjectPath))
+                    {
+                        filtered.Add(item);
+                    }
+                }
+            }
+
+            _pendingProjects = filtered;
+
+            // 必须在界面线程创建/显示窗口，否则窗口不会正常出现。
+            try
+            {
+                _uiControl.BeginInvoke((Action)(() => ApplyPendingOnUiThread(filtered)));
+            }
+            catch (Exception ex)
+            {
+                _log.Error("派发未完成提醒失败", ex);
+            }
+        }
+
+        private void ApplyPendingOnUiThread(List<PendingProjectInfo> filtered)
+        {
+            try
+            {
+                if (filtered.Count == 0)
+                {
+                    StopPendingMonitor();
+                    if (_pendingForm != null && !_pendingForm.IsDisposed)
+                    {
+                        _pendingForm.Hide();
+                    }
+                    return;
+                }
+
+                _log.Warn("存在 " + filtered.Count + " 个未成功备份的工程，弹出提醒");
+
+                EnsurePendingForm();
+                _pendingForm.SetRows(BuildRows(filtered, "检测中…"));
+                _pendingForm.SetStatus("后台正在检测工程是否已保存；检测到保存后将自动执行备份。");
+                _pendingForm.Show();
+                _pendingForm.WindowState = FormWindowState.Normal;
+                _pendingForm.BringToForeground();
+
+                // 不在这里设置 _lastPendingAttempt：首次检测到"已保存"时必须立即补备。
+                _pendingTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                _log.Error("显示未完成提醒失败", ex);
+                ShowBalloon("显示未完成提醒失败：" + ex.Message);
+            }
+        }
+
+        private void EnsurePendingForm()
+        {
+            if (_pendingForm != null && !_pendingForm.IsDisposed)
+            {
+                return;
+            }
+
+            _pendingForm = new PendingBackupForm();
+            _pendingForm.BackupRequested += () =>
+            {
+                StopPendingMonitor();
+                _pendingForm.SetStatus("正在执行备份…");
+                StartRound("补备-手动", false, CurrentCycleStartUtc(),
+                    summary => HandlePending(summary == null ? null : summary.Pending), _pendingProjects);
+            };
+        }
+
+        private void StopPendingMonitor()
+        {
+            try { _pendingTimer.Stop(); } catch { }
+        }
+
+        private void PollPending()
+        {
+            if (Interlocked.CompareExchange(ref _pendingBusy, 1, 0) != 0)
+            {
+                return;
+            }
+
+            List<PendingProjectInfo> snapshot = _pendingProjects;
+
+            Task.Run(() =>
+            {
+                var rows = new List<PendingRow>();
+                bool allSaved = snapshot.Count > 0;
+                bool anyFound = false;
+
+                foreach (PendingProjectInfo item in snapshot)
+                {
+                    ProjectStateResult probe = ProjectStateProbe.TryRead(item.ProjectPath);
+                    string state;
+
+                    if (probe.IsModified.HasValue)
+                    {
+                        anyFound = true;
+                        state = probe.IsModified.Value ? "未保存" : "已保存";
+                        if (probe.IsModified.Value)
+                        {
+                            allSaved = false;
+                        }
+                    }
+                    else
+                    {
+                        state = "未找到";
+                        allSaved = false;
+                    }
+
+                    rows.Add(new PendingRow
+                    {
+                        ProjectName = item.ProjectName,
+                        ProjectPath = item.ProjectPath,
+                        Reason = item.Reason,
+                        State = state
+                    });
+                }
+
+                bool shouldBackup = allSaved && anyFound
+                    && (DateTime.Now - _lastPendingAttempt).TotalMinutes >= Math.Max(1, _settings.PendingRetryMinutes);
+
+                try
+                {
+                    _uiControl.BeginInvoke((Action)(() =>
+                    {
+                        if (_pendingForm != null && !_pendingForm.IsDisposed)
+                        {
+                            _pendingForm.SetRows(rows);
+                            _pendingForm.SetStatus(shouldBackup
+                                ? "检测到工程已保存，正在自动执行备份…"
+                                : "后台正在检测工程是否已保存；检测到保存后将自动执行备份。");
+                        }
+
+                        Interlocked.Exchange(ref _pendingBusy, 0);
+
+                        if (shouldBackup && !IsRoundBusy())
+                        {
+                            _lastPendingAttempt = DateTime.Now;
+                            StopPendingMonitor();
+                            StartRound("补备-自动", false, CurrentCycleStartUtc(),
+                                summary => HandlePending(summary == null ? null : summary.Pending), _pendingProjects);
+                        }
+                    }));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _pendingBusy, 0);
+                }
+            });
+        }
+
+        private static List<PendingRow> BuildRows(List<PendingProjectInfo> projects, string state)
+        {
+            var rows = new List<PendingRow>();
+            foreach (PendingProjectInfo item in projects)
+            {
+                rows.Add(new PendingRow
+                {
+                    ProjectName = item.ProjectName,
+                    ProjectPath = item.ProjectPath,
+                    Reason = item.Reason,
+                    State = state
+                });
+            }
+            return rows;
+        }
+
+        private void OpenScheduleSettings()
+        {
+            try
+            {
+                using (var form = new ScheduleSettingsForm(_settings))
+                {
+                    if (form.ShowDialog() == DialogResult.OK)
+                    {
+                        TimeSpan tod;
+                        if (_settings.ScheduleEnabled && _settings.TryGetScheduleTimeOfDay(out tod))
+                        {
+                            DateTime next = SchedulePlanner.NextAnchor(DateTime.Now, tod, _settings.ScheduleCycleHours);
+                            _log.Info(string.Format("定时设置已更新：下次 {0:yyyy-MM-dd HH:mm}，周期 {1} 小时，仅修改后备份={2}",
+                                next, _settings.ScheduleCycleHours, _settings.OnlyBackupWhenModified));
+                            ShowBalloon("定时设置已保存，下次 " + next.ToString("MM-dd HH:mm"));
+                        }
+                        else
+                        {
+                            _log.Info("定时设置已更新：已停用定时备份");
+                            ShowBalloon("定时备份已停用");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error("打开定时设置失败", ex);
+                ShowBalloon("打开定时设置失败：" + ex.Message);
+            }
+        }
+
+        private void OpenTargetsSettings()
+        {
+            try
+            {
+                using (var form = new ArchiveTargetsForm(_targets, _log))
+                {
+                    form.ShowDialog();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error("打开归档目录设置失败", ex);
+                ShowBalloon("打开归档目录设置失败：" + ex.Message);
+            }
+        }
+
+        private void OpenHistoryFolder()
+        {
+            try
+            {
+                string directory = Path.Combine(Path.GetDirectoryName(_log.CurrentLogFilePath), "ProjectHistory");
+                Directory.CreateDirectory(directory);
+                OpenPath(directory, false);
+            }
+            catch (Exception ex)
+            {
+                ShowBalloon("打开修改记录失败：" + ex.Message);
+            }
+        }
+
+        private void ShowBalloon(string message)
+        {
+            // 未保存/变脏类告警改用前台提醒窗口，不再用会自动折叠的气泡。
+            if (IsPendingRelatedAlert(message))
+            {
+                return;
+            }
+
+            try
+            {
+                if (_uiControl.IsDisposed)
+                {
+                    return;
+                }
+
+                _uiControl.BeginInvoke((Action)(() =>
+                {
+                    try
+                    {
+                        _notifyIcon.ShowBalloonTip(5000, "TIA 自动归档", message, ToolTipIcon.Info);
+                    }
+                    catch
+                    {
+                    }
+                }));
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsPendingRelatedAlert(string message)
+        {
+            if (string.IsNullOrEmpty(message))
+            {
+                return false;
+            }
+
+            return message.StartsWith("[ProjectUnsaved]", StringComparison.Ordinal)
+                   || message.StartsWith("[ProjectBecameModified]", StringComparison.Ordinal)
+                   || message.StartsWith("[ProjectStateUnknown]", StringComparison.Ordinal);
+        }
+
+        private static void OpenPath(string path, bool selectFile)
+        {
+            try
+            {
+                string arguments = selectFile ? "/select,\"" + path + "\"" : "\"" + path + "\"";
+                System.Diagnostics.Process.Start("explorer.exe", arguments);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("打开失败：" + ex.Message, "TIA 自动归档",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        protected override void ExitThreadCore()
+        {
+            _log.Info("托盘程序准备退出");
+
+            try { _scanTimer.Stop(); _scanTimer.Dispose(); } catch { }
+            try { _scheduleTimer.Stop(); _scheduleTimer.Dispose(); } catch { }
+            try { _pendingTimer.Stop(); _pendingTimer.Dispose(); } catch { }
+            try { _shutdown.Cancel(); } catch { }
+
+            Task running;
+            lock (_taskGate)
+            {
+                running = _runningTask;
+            }
+
+            if (running != null)
+            {
+                try { running.Wait(5000); } catch { }
+            }
+
+            try
+            {
+                if (_pendingForm != null && !_pendingForm.IsDisposed)
+                {
+                    _pendingForm.Dispose();
+                }
+            }
+            catch { }
+
+            try { _notifyIcon.Visible = false; _notifyIcon.Dispose(); } catch { }
+            try { if (!_uiControl.IsDisposed) _uiControl.Dispose(); } catch { }
+            try { _service.Dispose(); } catch { }
+            try { _shutdown.Dispose(); } catch { }
+
+            _log.Info("托盘程序已退出");
+            base.ExitThreadCore();
+        }
+    }
+}
