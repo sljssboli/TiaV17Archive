@@ -32,6 +32,9 @@ archive-targets.json
 *.zap17
 *.zap19
 
+# Packaging output
+/dist/
+
 # OS misc
 Thumbs.db
 desktop.ini

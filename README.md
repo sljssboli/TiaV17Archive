@@ -4,6 +4,8 @@
 
 TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** 实现。
 
+> 免安装发行版见 [Releases](https://github.com/sljssboli/TiaV17Archive/releases)：下载 `TiaV17Archive-<版本>-win-x64.zip`，解压后双击 `TiaV17Archive.Tray.exe` 即可运行。
+
 一套可在现场运行的串行归档工具：**多版本（V14–V19）逐程序串行归档、按规则分目录、定时自动备份、未完成前台提醒并可自动补备、生成工程修改记录**，全程不保存、不关闭用户的工程与 TIA。
 
 ## 项目结构
@@ -37,11 +39,27 @@ dotnet build .\TiaV17Archive.sln
 
 产物目录：`src\TiaV17Archive.Tray\bin\Debug\net48\`（其中 `TiaV17Archive.Host.dll` 必须一并部署）。
 
+## 打包发行版
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\packaging\package.ps1
+```
+
+脚本会做 Release 构建、收集运行时文件并压缩，输出：
+
+- `dist\TiaV17Archive-<版本>-win-x64\` — 免安装文件夹，双击 `TiaV17Archive.Tray.exe` 即运行
+- `dist\TiaV17Archive-<版本>-win-x64.zip` — 直接分发用
+
+版本号取自 [Directory.Build.props](Directory.Build.props) 的 `<Version>`。发行包不包含二进制外的东西：`bin/obj`、运行时生成的 `archive-state.json` / `archive-targets.json` 都不入库。
+
+> .NET Framework 4.8 不支持单文件发布，且 `TiaV17Archive.Host.dll` 由子 AppDomain 按程序集名加载（多版本隔离），因此发行物是"文件夹 + ZIP"，不是单个 exe。
+
 ## 部署与使用
 
-1. 复制整个输出目录（含 `TiaV17Archive.Host.dll`）到现场机器。
+1. 解压 `TiaV17Archive-<版本>-win-x64.zip`，整个文件夹拷到现场机器（缺 `TiaV17Archive.Host.dll` / `Core.dll` 会无法归档）。
 2. 首次部署建议以管理员执行一次 `TiaV17Archive.Console.exe --register-openness`，输入 `YES` 完成 Openness 白名单登记（消除每次启动的授权弹窗）。
 3. 启动 `TiaV17Archive.Tray.exe`，通过托盘右键菜单操作：立即备份、定时备份设置、归档目录设置等。
+4. 包内 `使用说明.txt` 含同样的现场操作说明。
 
 ## 文档
 

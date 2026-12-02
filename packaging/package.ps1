@@ -1,0 +1,114 @@
+﻿<#
+.SYNOPSIS
+    生成便携发行包：Release 构建 → 收集运行时文件 → 压缩为 ZIP。
+
+.DESCRIPTION
+    .NET Framework 4.8 不支持单文件发布，且 TiaV17Archive.Host.dll 由子 AppDomain
+    按程序集名加载（多版本隔离），因此发行包是"免安装文件夹"：
+    解压后双击 TiaV17Archive.Tray.exe 即可运行，整目录拷走即完成部署。
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\packaging\package.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$Configuration = 'Release',
+    [string]$OutputRoot = 'dist'
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$solution = Join-Path $repoRoot 'TiaV17Archive.sln'
+
+$dotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
+if (-not (Test-Path $dotnet)) {
+    $cmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($cmd) { $dotnet = $cmd.Source }
+}
+if (-not $dotnet -or -not (Test-Path $dotnet)) {
+    throw '未找到 dotnet。请安装 .NET SDK 8+，或把 dotnet.exe 放到 %LOCALAPPDATA%\Microsoft\dotnet\。'
+}
+
+Write-Host "构建 $Configuration ..." -ForegroundColor Cyan
+& $dotnet build $solution -c $Configuration --nologo -v m
+if ($LASTEXITCODE -ne 0) {
+    throw "构建失败，退出码 $LASTEXITCODE。"
+}
+
+$trayDir = Join-Path $repoRoot "src\TiaV17Archive.Tray\bin\$Configuration\net48"
+$consoleDir = Join-Path $repoRoot "src\TiaV17Archive.Console\bin\$Configuration\net48"
+foreach ($dir in @($trayDir, $consoleDir)) {
+    if (-not (Test-Path $dir)) { throw "找不到构建输出：$dir" }
+}
+
+$trayExe = Join-Path $trayDir 'TiaV17Archive.Tray.exe'
+$version = [System.Reflection.AssemblyName]::GetAssemblyName($trayExe).Version
+$versionText = '{0}.{1}.{2}' -f $version.Major, $version.Minor, $version.Build
+
+$packageName = "TiaV17Archive-$versionText-win-x64"
+$stageDir = Join-Path $repoRoot (Join-Path $OutputRoot $packageName)
+$zipPath = Join-Path $repoRoot (Join-Path $OutputRoot ($packageName + '.zip'))
+
+if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+Write-Host "收集文件 → $stageDir" -ForegroundColor Cyan
+$patterns = @('*.exe', '*.exe.config', '*.dll', '*.pdb')
+$copied = @{}
+foreach ($dir in @($trayDir, $consoleDir)) {
+    foreach ($pattern in $patterns) {
+        Get-ChildItem -Path $dir -Filter $pattern -File | ForEach-Object {
+            if (-not $copied.ContainsKey($_.Name)) {
+                Copy-Item $_.FullName -Destination $stageDir -Force
+                $copied[$_.Name] = $true
+            }
+        }
+    }
+}
+
+$usage = @'
+TIA Portal 工程自动归档工具 v__VERSION__（win-x64）
+====================================================
+
+【运行】
+  双击 TiaV17Archive.Tray.exe，常驻托盘；右键托盘图标使用菜单：
+    立即备份 / 定时备份设置… / 归档目录设置… / 退出
+
+【首次部署（建议以管理员执行一次）】
+  TiaV17Archive.Console.exe --register-openness
+  然后输入 YES。作用是把本目录写入所有已安装 TIA 版本的 Openness 白名单，
+  消除每次启动时的授权弹窗。不执行则首次运行需手工点"允许"。
+
+【部署注意事项】
+  1. 必须整个文件夹一起拷贝，TiaV17Archive.Host.dll 与 Core.dll 不能缺。
+  2. 不要只拷贝 exe；运行期会生成本目录下的 archive-state.json 与
+     archive-targets.json（状态与归档规则），首次运行自动创建。
+  3. 目标机器需要 .NET Framework 4.8 运行时（Windows 10 1809+ 已内置）。
+
+【命令行诊断】
+  TiaV17Archive.Console.exe --versions        列出本机已安装的 Openness 版本
+  TiaV17Archive.Console.exe --probe-attach    只连接并读取工程状态，不归档不保存
+  TiaV17Archive.Console.exe                   立即执行一轮归档
+
+【默认行为】
+  - 不保存、不关闭用户的工程与 TIA；工程有未保存修改时跳过并提示。
+  - 归档前有 60 秒倒计时，可取消或立即开始。
+  - 默认每天 00:00 自动备份一轮（可在设置中修改）。
+  - 归档与日志默认在 D:\TIA_AutoBackup 与程序目录 logs\ 下，可在设置中修改。
+'@
+$usage = $usage.Replace('__VERSION__', $versionText)
+$usagePath = Join-Path $stageDir '使用说明.txt'
+[System.IO.File]::WriteAllText($usagePath, $usage, (New-Object System.Text.UTF8Encoding($true)))
+
+Write-Host '压缩 ZIP ...' -ForegroundColor Cyan
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    (Resolve-Path $stageDir).Path, $zipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal, $true)
+
+$zipInfo = Get-Item $zipPath
+Write-Host ''
+Write-Host "完成：$($zipInfo.FullName)" -ForegroundColor Green
+Write-Host ('      版本 {0}，{1} 个文件，{2:N0} KB' -f $versionText, $copied.Count, ($zipInfo.Length / 1KB))
