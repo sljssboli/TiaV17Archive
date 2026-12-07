@@ -79,7 +79,9 @@ TIA Portal 工程自动归档工具 v__VERSION__（win-x64）
 
 【首次部署】
   1)（必做）把运行账户加入本地组 Siemens TIA Openness：
-     管理员命令提示符：
+     方式 A：托盘右键「Openness 状态自检…」→ 点「加入 Openness 组（需管理员）」，
+             在 UAC 提示中允许（可用管理员账户授权）。
+     方式 B：管理员命令提示符：
        net localgroup "Siemens TIA Openness" "本机\用户名" /add
      加入后必须注销并重新登录，再启动 TIA 与托盘程序；TIA 与托盘必须由
      同一账户、同一权限级别启动，否则 Attach 会被 DENIED（日志里会写明）。
