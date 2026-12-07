@@ -170,6 +170,7 @@ namespace TiaV17Archive.Core
                 sb.AppendLine("  → 账户已在组内，但当前登录令牌是加入组之前生成的，Attach 会被 DENIED。");
                 sb.AppendLine("     处理（无需再加组）：保存工程 → 注销并重新登录 → 重启 TIA 与托盘程序。");
                 sb.AppendLine("     远程桌面可直接注销后重连，不必重启机器：shutdown /l");
+                sb.AppendLine("     或点本窗口「免注销刷新权限…」：用 runas 新建登录会话启动 TIA 与托盘（需输入一次 Windows 密码）。");
             }
             else
             {
@@ -177,6 +178,7 @@ namespace TiaV17Archive.Core
                 sb.AppendLine("     处理（管理员 cmd）：");
                 sb.AppendLine("       net localgroup \"" + OpennessGroupName + "\" \"" + UserName + "\" /add");
                 sb.AppendLine("     然后保存工程 → 注销并重新登录（shutdown /l）→ 重启 TIA 与托盘程序。");
+                sb.AppendLine("     或加组后点本窗口「免注销刷新权限…」。");
             }
             sb.AppendLine();
 

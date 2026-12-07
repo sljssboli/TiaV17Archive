@@ -516,6 +516,10 @@ namespace TiaV17Archive.Tray
                 using (var form = new OpennessStatusForm())
                 {
                     form.ShowDialog();
+                    if (form.RestartRequested)
+                    {
+                        ExitThread();
+                    }
                 }
             }
             catch (Exception ex)

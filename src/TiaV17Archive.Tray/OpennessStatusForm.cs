@@ -1,5 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.Linq;
+using System.Security.Principal;
 using System.Windows.Forms;
 using TiaV17Archive.Core;
 
@@ -13,7 +17,10 @@ namespace TiaV17Archive.Tray
     {
         private readonly TextBox _text;
         private readonly Button _fixButton;
+        private readonly Button _freshButton;
         private OpennessSelfCheck _lastCheck;
+
+        public bool RestartRequested { get; private set; }
 
         public OpennessStatusForm()
         {
@@ -43,6 +50,9 @@ namespace TiaV17Archive.Tray
             _fixButton = new Button { Text = "加入 Openness 组（需管理员）", Location = new Point(132, 522), Size = new Size(190, 30) };
             _fixButton.Click += (s, e) => FixGroup();
 
+            _freshButton = new Button { Text = "免注销刷新权限…", Location = new Point(332, 522), Size = new Size(160, 30) };
+            _freshButton.Click += (s, e) => RefreshWithFreshSession();
+
             var refresh = new Button { Text = "重新检查", Location = new Point(566, 522), Size = new Size(90, 30) };
             refresh.Click += (s, e) => RefreshReport();
 
@@ -57,6 +67,7 @@ namespace TiaV17Archive.Tray
             Controls.Add(_text);
             Controls.Add(copy);
             Controls.Add(_fixButton);
+            Controls.Add(_freshButton);
             Controls.Add(refresh);
             Controls.Add(close);
             AcceptButton = close;
@@ -99,6 +110,64 @@ namespace TiaV17Archive.Tray
             _fixButton.Text = needsJoin
                 ? "加入 Openness 组（需管理员）"
                 : (needsRelogin ? "已在组内，请注销重登" : "安全组已配置");
+
+            bool needsFreshSession = _lastCheck != null && !_lastCheck.GroupInCurrentToken;
+            _freshButton.Enabled = needsFreshSession;
+            _freshButton.Text = needsFreshSession ? "免注销刷新权限…" : "权限已生效";
+        }
+
+        private void RefreshWithFreshSession()
+        {
+            IList<int> runningMajors = TiaProcessScanner.GetRunningPortalMajorVersions().OrderBy(m => m).ToList();
+            if (runningMajors.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "检测到 TIA Portal 正在运行（" + string.Join("、", runningMajors.Select(m => "V" + m))
+                    + "）。\r\n\r\n请先保存并关闭所有 TIA 窗口，再重试。\r\n"
+                    + "（本工具不会替你关闭 TIA，避免丢失未保存的工程。）",
+                    "免注销刷新权限", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            List<FreshSessionLauncher.PortalInstall> portals = FreshSessionLauncher.FindPortalExecutables();
+            if (portals.Count == 0)
+            {
+                MessageBox.Show(this,
+                    "未在默认安装目录找到 TIA Portal。\r\n\r\n"
+                    + "可手动执行：runas /user:\"" + WindowsIdentity.GetCurrent().Name + "\" \"<TIA 或托盘路径>\"\r\n"
+                    + "或直接注销后重新登录。",
+                    "免注销刷新权限", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            using (var form = new FreshSessionForm(portals))
+            {
+                if (form.ShowDialog(this) != DialogResult.OK || form.Selected == null)
+                {
+                    return;
+                }
+
+                string error;
+                Process process = FreshSessionLauncher.Launch(
+                    form.Selected.ExecutablePath, Application.ExecutablePath, out error);
+
+                if (process == null)
+                {
+                    MessageBox.Show(this, "启动新登录会话失败：" + error, "免注销刷新权限",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+
+                MessageBox.Show(this,
+                    "已打开新会话窗口。\r\n\r\n"
+                    + "请在弹出的黑窗口中输入 Windows 密码并回车；随后会自动启动 "
+                    + form.Selected + " 与新的托盘程序，当前托盘将退出。\r\n\r\n"
+                    + "若密码输入错误，可在该窗口重新执行命令。",
+                    "免注销刷新权限", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+                RestartRequested = true;
+                Close();
+            }
         }
 
         private void FixGroup()

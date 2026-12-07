@@ -85,6 +85,8 @@ TIA Portal 工程自动归档工具 v__VERSION__（win-x64）
        net localgroup "Siemens TIA Openness" "本机\用户名" /add
      加入后必须注销并重新登录，再启动 TIA 与托盘程序；TIA 与托盘必须由
      同一账户、同一权限级别启动，否则 Attach 会被 DENIED（日志里会写明）。
+     已加组但不想注销：托盘「Openness 状态自检…」→「免注销刷新权限…」，
+     按提示输入一次 Windows 密码，由新登录会话启动 TIA 与托盘即可。
   2)（可选，管理员执行一次）
        TiaV17Archive.Console.exe --register-openness
      然后输入 YES。作用是把本目录写入所有已安装 TIA 版本的 Openness 白名单，
