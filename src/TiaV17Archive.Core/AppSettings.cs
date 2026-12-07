@@ -37,12 +37,18 @@ namespace TiaV17Archive.Core
         /// <summary>仅在工程自上次备份后被修改过才备份（默认关闭）。</summary>
         public bool OnlyBackupWhenModified { get; private set; }
 
+        /// <summary>工程持续未保存超过阈值时气泡提醒（默认开启）。</summary>
+        public bool UnsavedWarnEnabled { get; private set; }
+
+        /// <summary>未保存提醒的超时阈值（分钟）。</summary>
+        public int UnsavedWarnMinutes { get; private set; }
+
         public static AppSettings Load()
         {
             return new AppSettings
             {
                 BackupRoot = GetString("BackupRoot", @"D:\TIA_AutoBackup"),
-                ScanIntervalMinute = GetInt("ScanIntervalMinute", 5),
+                ScanIntervalMinute = GetInt("ScanIntervalMinute", 30),
                 CountdownSeconds = GetInt("CountdownSeconds", 60),
                 RetryCount = GetInt("RetryCount", 2),
                 RetryDelayMs = GetInt("RetryDelayMs", 1500),
@@ -56,7 +62,9 @@ namespace TiaV17Archive.Core
                 ScheduleCycleHours = GetInt("ScheduleCycleHours", 24),
                 PendingRetryMinutes = GetInt("PendingRetryMinutes", 60),
                 PendingPollSeconds = GetInt("PendingPollSeconds", 15),
-                OnlyBackupWhenModified = GetBool("OnlyBackupWhenModified", false)
+                OnlyBackupWhenModified = GetBool("OnlyBackupWhenModified", false),
+                UnsavedWarnEnabled = GetBool("UnsavedWarnEnabled", true),
+                UnsavedWarnMinutes = GetInt("UnsavedWarnMinutes", 5)
             };
         }
 
@@ -97,6 +105,8 @@ namespace TiaV17Archive.Core
 
             if (ScanIntervalMinute <= 0)
                 errors.Add("ScanIntervalMinute 必须大于 0。");
+            else if (ScanIntervalMinute > 1440)
+                errors.Add("ScanIntervalMinute 不能超过 1440（24 小时）。");
 
             if (RetryCount < 0)
                 errors.Add("RetryCount 不能为负数。");
@@ -138,23 +148,33 @@ namespace TiaV17Archive.Core
             if (PendingPollSeconds < 5 || PendingPollSeconds > 3600)
                 errors.Add("PendingPollSeconds 必须在 5–3600 之间。");
 
+            if (UnsavedWarnMinutes < 1 || UnsavedWarnMinutes > 720)
+                errors.Add("UnsavedWarnMinutes 必须在 1–720 之间。");
+
             return errors;
         }
 
         /// <summary>写入 app.config 并同步到当前实例（界面保存用）。</summary>
-        public void SaveSchedule(bool enabled, string time, int cycleHours, int retryMinutes, bool onlyWhenModified)
+        public void SaveSchedule(bool enabled, string time, int cycleHours, int retryMinutes, bool onlyWhenModified,
+            int scanIntervalMinutes, bool unsavedWarnEnabled, int unsavedWarnMinutes)
         {
             SetConfigValue("ScheduleEnabled", enabled ? "true" : "false");
             SetConfigValue("ScheduleTime", time);
             SetConfigValue("ScheduleCycleHours", cycleHours.ToString(CultureInfo.InvariantCulture));
             SetConfigValue("PendingRetryMinutes", retryMinutes.ToString(CultureInfo.InvariantCulture));
             SetConfigValue("OnlyBackupWhenModified", onlyWhenModified ? "true" : "false");
+            SetConfigValue("ScanIntervalMinute", scanIntervalMinutes.ToString(CultureInfo.InvariantCulture));
+            SetConfigValue("UnsavedWarnEnabled", unsavedWarnEnabled ? "true" : "false");
+            SetConfigValue("UnsavedWarnMinutes", unsavedWarnMinutes.ToString(CultureInfo.InvariantCulture));
 
             ScheduleEnabled = enabled;
             ScheduleTime = time;
             ScheduleCycleHours = cycleHours;
             PendingRetryMinutes = retryMinutes;
             OnlyBackupWhenModified = onlyWhenModified;
+            ScanIntervalMinute = scanIntervalMinutes;
+            UnsavedWarnEnabled = unsavedWarnEnabled;
+            UnsavedWarnMinutes = unsavedWarnMinutes;
         }
 
         private static void SetConfigValue(string key, string value)

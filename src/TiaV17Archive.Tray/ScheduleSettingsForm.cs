@@ -15,6 +15,9 @@ namespace TiaV17Archive.Tray
         private readonly NumericUpDown _cycle = new NumericUpDown();
         private readonly NumericUpDown _retry = new NumericUpDown();
         private readonly CheckBox _onlyModified = new CheckBox();
+        private readonly NumericUpDown _scanInterval = new NumericUpDown();
+        private readonly CheckBox _unsavedWarn = new CheckBox();
+        private readonly NumericUpDown _unsavedMinutes = new NumericUpDown();
 
         public ScheduleSettingsForm(AppSettings settings)
         {
@@ -26,7 +29,7 @@ namespace TiaV17Archive.Tray
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            ClientSize = new Size(470, 300);
+            ClientSize = new Size(520, 470);
             Font = new Font("Microsoft YaHei UI", 9F);
 
             _enabled.Text = "启用定时自动备份";
@@ -65,21 +68,57 @@ namespace TiaV17Archive.Tray
 
             _onlyModified.Text = "仅在工程被修改后才备份（默认关闭，即每个周期都必须备份）";
             _onlyModified.Location = new Point(20, 180);
-            _onlyModified.Size = new Size(430, 24);
+            _onlyModified.Size = new Size(470, 24);
             _onlyModified.Checked = settings.OnlyBackupWhenModified;
 
-            var hint = new Label
+            var sectionLabel = new Label
             {
-                Text = "说明：定时任务未成功（工程未保存 / 被取消 / 出错）时会弹出提醒，\n并在后台检测到工程被保存后自动补做备份。",
-                Location = new Point(20, 210),
-                Size = new Size(430, 44),
+                Text = "扫描与未保存提醒",
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+                Location = new Point(20, 216),
+                AutoSize = true
+            };
+
+            var scanLabel = new Label { Text = "扫描周期（分钟）：", Location = new Point(20, 250), AutoSize = true };
+            _scanInterval.Location = new Point(200, 246);
+            _scanInterval.Size = new Size(90, 25);
+            _scanInterval.Minimum = 1;
+            _scanInterval.Maximum = 1440;
+            _scanInterval.Value = Math.Max(1, Math.Min(1440, settings.ScanIntervalMinute));
+            var scanHint = new Label
+            {
+                Text = "默认 30 分钟；保存后立即生效",
+                Location = new Point(300, 250),
+                Size = new Size(200, 22),
                 ForeColor = Color.DimGray
             };
 
-            var save = new Button { Text = "保存", Location = new Point(250, 258), Size = new Size(95, 30) };
+            _unsavedWarn.Text = "工程持续未保存时弹气泡提醒（默认开启）";
+            _unsavedWarn.Location = new Point(20, 284);
+            _unsavedWarn.Size = new Size(470, 24);
+            _unsavedWarn.Checked = settings.UnsavedWarnEnabled;
+
+            var unsavedLabel = new Label { Text = "超时阈值（分钟）：", Location = new Point(20, 318), AutoSize = true };
+            _unsavedMinutes.Location = new Point(200, 314);
+            _unsavedMinutes.Size = new Size(90, 25);
+            _unsavedMinutes.Minimum = 1;
+            _unsavedMinutes.Maximum = 720;
+            _unsavedMinutes.Value = Math.Max(1, Math.Min(720, settings.UnsavedWarnMinutes));
+            _unsavedMinutes.Enabled = settings.UnsavedWarnEnabled;
+            _unsavedWarn.CheckedChanged += (s, e) => _unsavedMinutes.Enabled = _unsavedWarn.Checked;
+
+            var hint = new Label
+            {
+                Text = "说明：未保存提醒在工程有未保存修改持续超过阈值时弹出（TIA 编辑时容易崩溃）；保存后自动清除，仍在编辑则每满一个阈值再次提醒。\n定时任务未成功（工程未保存 / 被取消 / 出错）时也会弹出未完成提醒，并在检测到保存后自动补做备份。",
+                Location = new Point(20, 348),
+                Size = new Size(480, 56),
+                ForeColor = Color.DimGray
+            };
+
+            var save = new Button { Text = "保存", Location = new Point(300, 418), Size = new Size(95, 30) };
             save.Click += (s, e) => Save();
 
-            var cancel = new Button { Text = "取消", Location = new Point(355, 258), Size = new Size(95, 30) };
+            var cancel = new Button { Text = "取消", Location = new Point(405, 418), Size = new Size(95, 30) };
             cancel.Click += (s, e) => Close();
 
             Controls.Add(_enabled);
@@ -91,6 +130,13 @@ namespace TiaV17Archive.Tray
             Controls.Add(retryLabel);
             Controls.Add(_retry);
             Controls.Add(_onlyModified);
+            Controls.Add(sectionLabel);
+            Controls.Add(scanLabel);
+            Controls.Add(_scanInterval);
+            Controls.Add(scanHint);
+            Controls.Add(_unsavedWarn);
+            Controls.Add(unsavedLabel);
+            Controls.Add(_unsavedMinutes);
             Controls.Add(hint);
             Controls.Add(save);
             Controls.Add(cancel);
@@ -102,7 +148,8 @@ namespace TiaV17Archive.Tray
 
             try
             {
-                _settings.SaveSchedule(_enabled.Checked, time, (int)_cycle.Value, (int)_retry.Value, _onlyModified.Checked);
+                _settings.SaveSchedule(_enabled.Checked, time, (int)_cycle.Value, (int)_retry.Value, _onlyModified.Checked,
+                    (int)_scanInterval.Value, _unsavedWarn.Checked, (int)_unsavedMinutes.Value);
                 DialogResult = DialogResult.OK;
                 Close();
             }

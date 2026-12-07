@@ -29,6 +29,13 @@ namespace TiaV17Archive.Tray
         private readonly System.Timers.Timer _scanTimer;
         private readonly System.Timers.Timer _scheduleTimer;
         private readonly System.Windows.Forms.Timer _pendingTimer;
+        private readonly System.Timers.Timer _unsavedTimer;
+        private readonly Dictionary<string, DateTime> _dirtySince =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> _dirtyWarnedAt =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private int _unsavedBusy;
+        private DateTime _unsavedCooldownUntil = DateTime.MinValue;
         private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
         private readonly object _taskGate = new object();
         private Task _runningTask;
@@ -102,7 +109,7 @@ namespace TiaV17Archive.Tray
             };
             _notifyIcon.DoubleClick += (s, e) => StartRound("手动", false);
 
-            _alerts.Alert += ShowBalloon;
+            _alerts.Alert += message => ShowBalloon(message);
             _log.WriteFailed += message => ShowBalloon("日志写入失败：" + message);
 
             _scanTimer = new System.Timers.Timer(Math.Max(1, settings.ScanIntervalMinute) * 60000.0) { AutoReset = true };
@@ -118,6 +125,11 @@ namespace TiaV17Archive.Tray
                 Interval = Math.Max(5, settings.PendingPollSeconds) * 1000
             };
             _pendingTimer.Tick += (s, e) => PollPending();
+
+            // 未保存超时提醒：每分钟检查一次所有已打开工程的 IsModified，超过阈值弹气泡。
+            _unsavedTimer = new System.Timers.Timer(60000) { AutoReset = true };
+            _unsavedTimer.Elapsed += (s, e) => CheckUnsavedProjects();
+            _unsavedTimer.Start();
 
             _log.Info(string.Format(
                 "托盘程序已启动：扫描周期 {0} 分钟，倒计时 {1} 秒，备份目录 {2}",
@@ -509,6 +521,16 @@ namespace TiaV17Archive.Tray
             return rows;
         }
 
+        private void ApplyScanInterval()
+        {
+            double interval = Math.Max(1, _settings.ScanIntervalMinute) * 60000.0;
+            if (Math.Abs(_scanTimer.Interval - interval) > 0.5)
+            {
+                _scanTimer.Interval = interval;
+                _log.Info("扫描周期已更新：" + _settings.ScanIntervalMinute + " 分钟");
+            }
+        }
+
         private void OpenOpennessStatus()
         {
             try
@@ -578,6 +600,121 @@ namespace TiaV17Archive.Tray
             }
         }
 
+        private void CheckUnsavedProjects()
+        {
+            if (_shutdown.IsCancellationRequested || !_settings.UnsavedWarnEnabled || IsRoundBusy())
+            {
+                return;
+            }
+
+            if (DateTime.Now < _unsavedCooldownUntil)
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _unsavedBusy, 1) != 0)
+            {
+                return;
+            }
+
+            Task<List<OpenProjectState>> probe = Task.Run(() => ProjectStateProbe.TryReadAll());
+            try
+            {
+                if (!probe.Wait(TimeSpan.FromSeconds(60)))
+                {
+                    _log.Warn("未保存提醒检查超时（可能有 Openness 授权弹窗未处理），暂停 10 分钟后再试。");
+                    _unsavedCooldownUntil = DateTime.Now.AddMinutes(10);
+                    probe.ContinueWith(t => Interlocked.Exchange(ref _unsavedBusy, 0));
+                    return;
+                }
+
+                ProcessUnsavedStates(probe.Result);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("未保存提醒检查失败：" + ex.Message);
+            }
+            finally
+            {
+                if (probe.IsCompleted)
+                {
+                    Interlocked.Exchange(ref _unsavedBusy, 0);
+                }
+            }
+        }
+
+        private void ProcessUnsavedStates(List<OpenProjectState> states)
+        {
+            var overdue = new List<string>();
+            DateTime now = DateTime.Now;
+            int threshold = Math.Max(1, _settings.UnsavedWarnMinutes);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (OpenProjectState state in states)
+            {
+                if (string.IsNullOrEmpty(state.ProjectPath) || !state.IsModified.HasValue)
+                {
+                    continue;
+                }
+
+                string path = state.ProjectPath;
+                seen.Add(path);
+
+                if (!state.IsModified.Value)
+                {
+                    _dirtySince.Remove(path);
+                    _dirtyWarnedAt.Remove(path);
+                    continue;
+                }
+
+                DateTime since;
+                if (!_dirtySince.TryGetValue(path, out since))
+                {
+                    _dirtySince[path] = now;
+                    continue;
+                }
+
+                if ((now - since).TotalMinutes < threshold)
+                {
+                    continue;
+                }
+
+                DateTime warned;
+                if (_dirtyWarnedAt.TryGetValue(path, out warned) && (now - warned).TotalMinutes < threshold)
+                {
+                    continue;
+                }
+
+                _dirtyWarnedAt[path] = now;
+                string name = string.IsNullOrEmpty(state.ProjectName)
+                    ? Path.GetFileNameWithoutExtension(path)
+                    : state.ProjectName;
+
+                overdue.Add(name);
+                _log.Warn(string.Format("工程 {0} 已持续未保存 {1:N0} 分钟（阈值 {2} 分钟）",
+                    name, (now - since).TotalMinutes, threshold));
+            }
+
+            foreach (string stale in _dirtySince.Keys.Where(k => !seen.Contains(k)).ToList())
+            {
+                _dirtySince.Remove(stale);
+                _dirtyWarnedAt.Remove(stale);
+            }
+
+            if (overdue.Count > 0)
+            {
+                string names = string.Join("、", overdue.Take(3));
+                if (overdue.Count > 3)
+                {
+                    names += " 等 " + overdue.Count + " 个工程";
+                }
+
+                ShowBalloon(string.Format(
+                    "以下工程已超过 {0} 分钟未保存：{1}\r\nTIA 编辑时容易崩溃，请及时保存。",
+                    threshold, names), ToolTipIcon.Warning);
+            }
+        }
+
         private void OpenScheduleSettings()
         {
             try
@@ -586,6 +723,7 @@ namespace TiaV17Archive.Tray
                 {
                     if (form.ShowDialog() == DialogResult.OK)
                     {
+                        ApplyScanInterval();
                         TimeSpan tod;
                         if (_settings.ScheduleEnabled && _settings.TryGetScheduleTimeOfDay(out tod))
                         {
@@ -639,7 +777,7 @@ namespace TiaV17Archive.Tray
             }
         }
 
-        private void ShowBalloon(string message)
+        private void ShowBalloon(string message, ToolTipIcon icon = ToolTipIcon.Info)
         {
             // 未保存/变脏类告警改用前台提醒窗口，不再用会自动折叠的气泡。
             if (IsPendingRelatedAlert(message))
@@ -658,7 +796,7 @@ namespace TiaV17Archive.Tray
                 {
                     try
                     {
-                        _notifyIcon.ShowBalloonTip(5000, "TIA 自动归档", message, ToolTipIcon.Info);
+                        _notifyIcon.ShowBalloonTip(5000, "TIA 自动归档", message, icon);
                     }
                     catch
                     {
@@ -703,6 +841,7 @@ namespace TiaV17Archive.Tray
             try { _scanTimer.Stop(); _scanTimer.Dispose(); } catch { }
             try { _scheduleTimer.Stop(); _scheduleTimer.Dispose(); } catch { }
             try { _pendingTimer.Stop(); _pendingTimer.Dispose(); } catch { }
+            try { _unsavedTimer.Stop(); _unsavedTimer.Dispose(); } catch { }
             try { _shutdown.Cancel(); } catch { }
 
             Task running;
