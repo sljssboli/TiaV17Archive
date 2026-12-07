@@ -21,6 +21,8 @@ namespace TiaV17Archive.ConsoleApp
                         return ProbeAttach();
                     case "--versions":
                         return ListVersions();
+                    case "--self-check":
+                        return SelfCheck(args.Length > 1 ? args[1] : null);
                     default:
                         Console.Error.WriteLine("未知参数：" + args[0]);
                         PrintUsage();
@@ -87,6 +89,25 @@ namespace TiaV17Archive.ConsoleApp
             Console.WriteLine("  TiaV17Archive.Console.exe --register-openness 把当前 exe 写入所有版本的白名单（需管理员）");
             Console.WriteLine("  TiaV17Archive.Console.exe --probe-attach      只连接并读取工程状态，不归档不保存");
             Console.WriteLine("  TiaV17Archive.Console.exe --versions          列出本机已安装的 Openness 版本");
+            Console.WriteLine("  TiaV17Archive.Console.exe --self-check [exe] 检查 Openness 组件 / 安全组 / 白名单（默认检查同目录的托盘 exe）");
+        }
+
+        private static int SelfCheck(string executablePath)
+        {
+            string exe = executablePath;
+            if (string.IsNullOrWhiteSpace(exe))
+            {
+                // 托盘 exe 才是真正执行归档的那个；缺省检查它，便于远程诊断。
+                string tray = System.IO.Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "TiaV17Archive.Tray.exe");
+                exe = System.IO.File.Exists(tray)
+                    ? tray
+                    : (Assembly.GetEntryAssembly() == null ? null : Assembly.GetEntryAssembly().Location);
+            }
+
+            OpennessSelfCheck check = OpennessSelfCheck.Run(exe);
+            Console.WriteLine(check.BuildReport());
+            return check.HasProblems ? 1 : 0;
         }
 
         private static int ListVersions()

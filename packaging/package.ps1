@@ -74,21 +74,30 @@ TIA Portal 工程自动归档工具 v__VERSION__（win-x64）
 
 【运行】
   双击 TiaV17Archive.Tray.exe，常驻托盘；右键托盘图标使用菜单：
-    立即备份 / 定时备份设置… / 归档目录设置… / 退出
+    立即备份 / 定时备份设置… / 归档目录设置… / 查看修改记录 /
+    打开备份目录 / 查看日志 / Openness 状态自检… / 开机自动启动 / 退出
 
-【首次部署（建议以管理员执行一次）】
-  TiaV17Archive.Console.exe --register-openness
-  然后输入 YES。作用是把本目录写入所有已安装 TIA 版本的 Openness 白名单，
-  消除每次启动时的授权弹窗。不执行则首次运行需手工点"允许"。
+【首次部署】
+  1)（必做）把运行账户加入本地组 Siemens TIA Openness：
+     管理员命令提示符：
+       net localgroup "Siemens TIA Openness" "本机\用户名" /add
+     加入后必须注销并重新登录，再启动 TIA 与托盘程序；TIA 与托盘必须由
+     同一账户、同一权限级别启动，否则 Attach 会被 DENIED（日志里会写明）。
+  2)（可选，管理员执行一次）
+       TiaV17Archive.Console.exe --register-openness
+     然后输入 YES。作用是把本目录写入所有已安装 TIA 版本的 Openness 白名单，
+     只消除授权弹窗，不能替代第 1 步。
 
 【部署注意事项】
   1. 必须整个文件夹一起拷贝，TiaV17Archive.Host.dll 与 Core.dll 不能缺。
   2. 不要只拷贝 exe；运行期会生成本目录下的 archive-state.json 与
      archive-targets.json（状态与归档规则），首次运行自动创建。
   3. 目标机器需要 .NET Framework 4.8 运行时（Windows 10 1809+ 已内置）。
+  4. 托盘菜单「开机自动启动」勾选后写当前用户 Run 键，无需管理员。
 
 【命令行诊断】
   TiaV17Archive.Console.exe --versions        列出本机已安装的 Openness 版本
+  TiaV17Archive.Console.exe --self-check      检查组件/安全组/白名单（推荐先跑）
   TiaV17Archive.Console.exe --probe-attach    只连接并读取工程状态，不归档不保存
   TiaV17Archive.Console.exe                   立即执行一轮归档
 

@@ -14,7 +14,7 @@ TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** �
 |---|---|---|
 | [`src/TiaV17Archive.Core`](src/TiaV17Archive.Core) | 类库 | 全部业务逻辑，**不引用任何西门子程序集** |
 | [`src/TiaV17Archive.Host`](src/TiaV17Archive.Host) | 类库 | 子 AppDomain 内用反射调用 Openness（多版本隔离） |
-| [`src/TiaV17Archive.Console`](src/TiaV17Archive.Console) | 控制台 | 命令行归档与诊断（`--versions` / `--probe-attach` / `--register-openness`） |
+| [`src/TiaV17Archive.Console`](src/TiaV17Archive.Console) | 控制台 | 命令行归档与诊断（`--versions` / `--probe-attach` / `--register-openness` / `--self-check`） |
 | [`src/TiaV17Archive.Tray`](src/TiaV17Archive.Tray) | 托盘 | 常驻、菜单、定时、提醒、设置界面 |
 | [`docs`](docs) | 文档 | 需求、设计、计划、变更记录、成果汇总 |
 
@@ -26,6 +26,8 @@ TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** �
 - **串行归档**：按版本升序、实例逐个执行
 - **目录规则**：`pathContains` / `nameStartsWith` / `regex` / `always`，支持 `{ProjectName}` 占位符并可界面编辑
 - **定时备份**：默认每天 00:00，可配置时刻与周期
+- **Openness 环境自检**：托盘菜单「Openness 状态自检…」显示组件版本、安全组是否生效、白名单与运行中的 TIA；启动时若安全组未生效会立即气泡告警，命令行可跑 `--self-check`
+- **开机自动启动**：托盘菜单勾选即写入当前用户 Run 键，可随时取消
 - **未完成提醒 + 自动补备**：前台窗口提醒保存，后台轮询检测到保存后立即补备未完成工程
 - **修改记录**：`logs\ProjectHistory\<工程名>.csv` 记录时间、事件、修改者、归档文件等
 
@@ -57,9 +59,10 @@ powershell -ExecutionPolicy Bypass -File .\packaging\package.ps1
 ## 部署与使用
 
 1. 解压 `TiaV17Archive-<版本>-win-x64.zip`，整个文件夹拷到现场机器（缺 `TiaV17Archive.Host.dll` / `Core.dll` 会无法归档）。
-2. 首次部署建议以管理员执行一次 `TiaV17Archive.Console.exe --register-openness`，输入 `YES` 完成 Openness 白名单登记（消除每次启动的授权弹窗）。
-3. 启动 `TiaV17Archive.Tray.exe`，通过托盘右键菜单操作：立即备份、定时备份设置、归档目录设置等。
-4. 包内 `使用说明.txt` 含同样的现场操作说明。
+2. **把运行账户加入本地组 `Siemens TIA Openness`**（TIA 安装 Openness 组件时创建）。加入后必须注销并重新登录，`Attach` 才不会再被 `DENIED`；TIA Portal 与托盘程序须由同一账户、同一权限级别启动。可用 `TiaV17Archive.Console.exe --self-check` 或托盘「Openness 状态自检…」确认是否生效。
+3. 首次部署建议以管理员执行一次 `TiaV17Archive.Console.exe --register-openness`，输入 `YES` 完成 Openness 白名单登记（只影响是否弹授权窗，不能替代第 2 步）。
+4. 启动 `TiaV17Archive.Tray.exe`，通过托盘右键菜单操作：立即备份、定时备份设置、归档目录设置、Openness 状态自检、开机自动启动等。
+5. 包内 `使用说明.txt` 含同样的现场操作说明。
 
 ## 文档
 

@@ -73,6 +73,12 @@ namespace TiaV17Archive.Tray
             // 后台预热 Openness 宿主，避免第一次点击时等待数秒。
             Task.Run(() => _service.WarmUpHosts());
 
+            // 启动即自检：安全组未生效时 Attach 会被 DENIED，提前告警避免整轮静默失败。
+            Task.Run(() => CheckOpennessEnvironment());
+
+            var autoStartItem = new ToolStripMenuItem("开机自动启动");
+            autoStartItem.Click += (s, e) => ToggleAutoStart();
+
             var menu = new ContextMenuStrip();
             menu.Items.Add("立即备份", null, (s, e) => StartRound("手动", false));
             menu.Items.Add("定时备份设置…", null, (s, e) => OpenScheduleSettings());
@@ -80,8 +86,12 @@ namespace TiaV17Archive.Tray
             menu.Items.Add("查看修改记录", null, (s, e) => OpenHistoryFolder());
             menu.Items.Add("打开备份目录", null, (s, e) => OpenPath(_targets.Config.Default, false));
             menu.Items.Add("查看日志", null, (s, e) => OpenPath(_log.CurrentLogFilePath, true));
+            menu.Items.Add("Openness 状态自检…", null, (s, e) => OpenOpennessStatus());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(autoStartItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, (s, e) => ExitThread());
+            menu.Opening += (s, e) => autoStartItem.Checked = StartupRegistration.IsEnabled();
 
             _notifyIcon = new NotifyIcon
             {
@@ -105,7 +115,7 @@ namespace TiaV17Archive.Tray
 
             _pendingTimer = new System.Windows.Forms.Timer
             {
-                Interval = Math.Max(10, settings.PendingPollSeconds) * 1000
+                Interval = Math.Max(5, settings.PendingPollSeconds) * 1000
             };
             _pendingTimer.Tick += (s, e) => PollPending();
 
@@ -497,6 +507,65 @@ namespace TiaV17Archive.Tray
                 });
             }
             return rows;
+        }
+
+        private void OpenOpennessStatus()
+        {
+            try
+            {
+                using (var form = new OpennessStatusForm())
+                {
+                    form.ShowDialog();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error("打开 Openness 状态自检失败", ex);
+                ShowBalloon("打开 Openness 状态自检失败：" + ex.Message);
+            }
+        }
+
+        private void ToggleAutoStart()
+        {
+            bool enable = !StartupRegistration.IsEnabled();
+            string error = StartupRegistration.SetEnabled(enable, Application.ExecutablePath);
+            if (error != null)
+            {
+                _log.Error("设置开机自启动失败：" + error);
+                ShowBalloon("设置开机自启动失败：" + error);
+                return;
+            }
+
+            _log.Info("开机自动启动已" + (enable ? "启用" : "禁用"));
+            ShowBalloon(enable ? "已设置为开机自动启动" : "已取消开机自动启动");
+        }
+
+        private void CheckOpennessEnvironment()
+        {
+            try
+            {
+                OpennessSelfCheck check = OpennessSelfCheck.Run(Application.ExecutablePath);
+                _log.Info("Openness 自检：" + check.SummaryLine());
+
+                if (!check.GroupExists)
+                {
+                    _log.Warn("Openness 自检：未发现本地组 '" + OpennessSelfCheck.OpennessGroupName
+                              + "'，Openness 组件可能未正确安装。");
+                    return;
+                }
+
+                if (!check.GroupInCurrentToken)
+                {
+                    _log.Warn("Openness 自检：当前账户登录令牌不含 '" + OpennessSelfCheck.OpennessGroupName
+                              + "' 组，Attach 将被 DENIED。加入该组后必须注销并重新登录，再重启 TIA 与托盘程序。");
+                    ShowBalloon("Openness 安全组未生效：请把当前账户加入 '"
+                                + OpennessSelfCheck.OpennessGroupName + "' 组并重新登录（详见右键菜单「Openness 状态自检」）");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("Openness 自检失败：" + ex.Message);
+            }
         }
 
         private void OpenScheduleSettings()
