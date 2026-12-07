@@ -270,7 +270,7 @@ namespace TiaV17Archive.Core
                 if (string.IsNullOrWhiteSpace(rule.MatchValue)
                     && !string.Equals(rule.MatchType, MatchTypeAlways, StringComparison.OrdinalIgnoreCase))
                 {
-                    errors.Add(label + "：匹配关键字不能为空（匹配方式为 always 时可留空）。");
+                    errors.Add(label + "：匹配关键字不能为空（匹配方式为「总是匹配 always」时可留空）。");
                 }
 
                 if (string.Equals(rule.MatchType, MatchTypeRegex, StringComparison.OrdinalIgnoreCase))
@@ -288,7 +288,7 @@ namespace TiaV17Archive.Core
                          && !string.Equals(rule.MatchType, MatchTypeAlways, StringComparison.OrdinalIgnoreCase)
                          && !string.Equals(rule.MatchType, MatchTypeNameStartsWith, StringComparison.OrdinalIgnoreCase))
                 {
-                    errors.Add(label + "：匹配方式只能是 pathContains / regex / always / nameStartsWith。");
+                    errors.Add(label + "：匹配方式无效，只能是 路径包含(pathContains) / 名称前缀(nameStartsWith) / 正则(regex) / 总是匹配(always)。");
                 }
 
                 if (string.IsNullOrWhiteSpace(rule.Target))

@@ -13,6 +13,25 @@ namespace TiaV17Archive.Tray
     /// </summary>
     internal sealed class ArchiveTargetsForm : Form
     {
+        private sealed class MatchTypeOption
+        {
+            public string Value { get; set; }
+            public string Text { get; set; }
+
+            public override string ToString()
+            {
+                return Text;
+            }
+        }
+
+        private static readonly MatchTypeOption[] MatchTypeOptions =
+        {
+            new MatchTypeOption { Value = ArchiveTargetsConfig.MatchTypePathContains, Text = "路径包含（pathContains）" },
+            new MatchTypeOption { Value = ArchiveTargetsConfig.MatchTypeNameStartsWith, Text = "名称前缀（nameStartsWith）" },
+            new MatchTypeOption { Value = ArchiveTargetsConfig.MatchTypeRegex, Text = "正则匹配（regex）" },
+            new MatchTypeOption { Value = ArchiveTargetsConfig.MatchTypeAlways, Text = "总是匹配（always）" }
+        };
+
         private readonly ArchiveTargetResolver _resolver;
         private readonly Logger _log;
 
@@ -62,7 +81,7 @@ namespace TiaV17Archive.Tray
 
             var exampleHint = new Label
             {
-                Text = "示例：① nameStartsWith + RF → E:\\Backup\\后地板    ② nameStartsWith + FE → E:\\Backup\\机舱    ③ pathContains + 奇瑞AGK → E:\\Backup\\AGK    ④ always + 留空 → D:\\TIA_AutoBackup\\{ProjectName}",
+                Text = "示例：① 名称前缀 nameStartsWith + RF → E:\\Backup\\后地板    ② 名称前缀 nameStartsWith + FE → E:\\Backup\\机舱    ③ 路径包含 pathContains + 奇瑞AGK → E:\\Backup\\AGK    ④ 总是匹配 always + 留空 → D:\\TIA_AutoBackup\\{ProjectName}",
                 Location = new Point(244, 72),
                 Size = new Size(720, 24),
                 ForeColor = Color.DimGray,
@@ -100,22 +119,20 @@ namespace TiaV17Archive.Tray
             {
                 Name = "colMatchType",
                 HeaderText = "匹配方式",
-                FillWeight = 16,
+                FillWeight = 20,
                 FlatStyle = FlatStyle.Flat,
-                DataSource = new[]
-                {
-                    ArchiveTargetsConfig.MatchTypePathContains,
-                    ArchiveTargetsConfig.MatchTypeNameStartsWith,
-                    ArchiveTargetsConfig.MatchTypeRegex,
-                    ArchiveTargetsConfig.MatchTypeAlways
-                }
+                DataSource = MatchTypeOptions,
+                DisplayMember = "Text",
+                ValueMember = "Value"
             });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colMatchValue", HeaderText = "关键字 / 正则", FillWeight = 22 });
-            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colTarget", HeaderText = "归档目录", FillWeight = 38 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colTarget", HeaderText = "归档目录", FillWeight = 34 });
+            _grid.Columns["colMatchType"].ToolTipText =
+                "路径包含：工程完整路径中出现该关键字即命中；名称前缀：工程名（不含扩展名）以该关键字开头；正则匹配：按正则表达式匹配工程完整路径；总是匹配：命中所有工程（通常配合 {ProjectName}）。";
 
             int buttonTop = 440;
             var addButton = MakeButton("新增规则", 12, buttonTop, 100);
-            addButton.Click += (s, e) => AddRow(new ArchiveTargetRule { Name = "新规则" });
+            addButton.Click += (s, e) => AddRow(new ArchiveTargetRule { Name = MakeUniqueRuleName("新规则") });
 
             var removeButton = MakeButton("删除", 120, buttonTop, 80);
             removeButton.Click += (s, e) => RemoveSelected();
@@ -200,11 +217,56 @@ namespace TiaV17Archive.Tray
             int index = _grid.Rows.Add(
                 rule.Enabled,
                 rule.Name,
-                string.IsNullOrWhiteSpace(rule.MatchType) ? ArchiveTargetsConfig.MatchTypePathContains : rule.MatchType,
+                NormalizeMatchType(rule.MatchType),
                 rule.MatchValue,
                 rule.Target);
 
             _grid.CurrentCell = _grid.Rows[index].Cells["colName"];
+        }
+
+        private static string NormalizeMatchType(string matchType)
+        {
+            foreach (MatchTypeOption option in MatchTypeOptions)
+            {
+                if (string.Equals(option.Value, matchType, StringComparison.OrdinalIgnoreCase))
+                {
+                    return option.Value;
+                }
+            }
+
+            return ArchiveTargetsConfig.MatchTypePathContains;
+        }
+
+        private string MakeUniqueRuleName(string baseName)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.IsNewRow)
+                {
+                    continue;
+                }
+
+                string name = Convert.ToString(row.Cells["colName"].Value);
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    used.Add(name.Trim());
+                }
+            }
+
+            if (!used.Contains(baseName))
+            {
+                return baseName;
+            }
+
+            for (int i = 2; ; i++)
+            {
+                string candidate = baseName + " " + i;
+                if (!used.Contains(candidate))
+                {
+                    return candidate;
+                }
+            }
         }
 
         private void AddProjectFolderRule()
@@ -215,7 +277,7 @@ namespace TiaV17Archive.Tray
 
             AddRow(new ArchiveTargetRule
             {
-                Name = "按工程名分目录",
+                Name = MakeUniqueRuleName("按工程名分目录"),
                 MatchType = ArchiveTargetsConfig.MatchTypeAlways,
                 MatchValue = string.Empty,
                 Target = System.IO.Path.Combine(baseDirectory, "{ProjectName}"),
@@ -257,9 +319,10 @@ namespace TiaV17Archive.Tray
             using (var dialog = new FolderBrowserDialog())
             {
                 dialog.Description = "选择归档目录";
-                if (Directory.Exists(box.Text))
+                string start = FindExistingDirectory(box.Text);
+                if (start != null)
                 {
-                    dialog.SelectedPath = box.Text;
+                    dialog.SelectedPath = start;
                 }
 
                 if (dialog.ShowDialog(this) == DialogResult.OK)
@@ -280,9 +343,13 @@ namespace TiaV17Archive.Tray
             {
                 dialog.Description = "选择该规则的归档目录";
                 string current = Convert.ToString(_grid.CurrentRow.Cells["colTarget"].Value);
-                if (Directory.Exists(current))
+                string defaultDirectory = (_defaultBox.Text ?? string.Empty).Trim();
+
+                // 优先当前规则目录（含上级），否则从"默认归档目录"开始，避免每次都从头浏览。
+                string start = FindExistingDirectory(current) ?? FindExistingDirectory(defaultDirectory);
+                if (start != null)
                 {
-                    dialog.SelectedPath = current;
+                    dialog.SelectedPath = start;
                 }
 
                 if (dialog.ShowDialog(this) == DialogResult.OK)
@@ -290,6 +357,30 @@ namespace TiaV17Archive.Tray
                     _grid.CurrentRow.Cells["colTarget"].Value = dialog.SelectedPath;
                 }
             }
+        }
+
+        /// <summary>沿父目录向上找到第一个存在的目录；都不存在时返回 null。</summary>
+        private static string FindExistingDirectory(string path)
+        {
+            string current = path;
+            while (!string.IsNullOrWhiteSpace(current))
+            {
+                if (Directory.Exists(current))
+                {
+                    return current;
+                }
+
+                try
+                {
+                    current = Path.GetDirectoryName(current);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            return null;
         }
 
         private ArchiveTargetsConfig BuildConfigFromGrid()
