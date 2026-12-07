@@ -18,6 +18,8 @@ namespace TiaV17Archive.Tray
         private readonly NumericUpDown _scanInterval = new NumericUpDown();
         private readonly CheckBox _unsavedWarn = new CheckBox();
         private readonly NumericUpDown _unsavedMinutes = new NumericUpDown();
+        private readonly NumericUpDown _autoCountdown = new NumericUpDown();
+        private readonly NumericUpDown _manualCountdown = new NumericUpDown();
 
         public ScheduleSettingsForm(AppSettings settings)
         {
@@ -29,7 +31,7 @@ namespace TiaV17Archive.Tray
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            ClientSize = new Size(520, 470);
+            ClientSize = new Size(520, 545);
             Font = new Font("Microsoft YaHei UI", 9F);
 
             _enabled.Text = "启用定时自动备份";
@@ -111,14 +113,50 @@ namespace TiaV17Archive.Tray
             {
                 Text = "说明：未保存提醒在工程有未保存修改持续超过阈值时弹出（TIA 编辑时容易崩溃）；保存后自动清除，仍在编辑则每满一个阈值再次提醒。\n定时任务未成功（工程未保存 / 被取消 / 出错）时也会弹出未完成提醒，并在检测到保存后自动补做备份。",
                 Location = new Point(20, 348),
-                Size = new Size(480, 56),
+                Size = new Size(480, 50),
                 ForeColor = Color.DimGray
             };
 
-            var save = new Button { Text = "保存", Location = new Point(300, 418), Size = new Size(95, 30) };
+            var countdownSection = new Label
+            {
+                Text = "倒计时",
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+                Location = new Point(20, 404),
+                AutoSize = true
+            };
+
+            var autoCountdownLabel = new Label { Text = "自动备份倒计时（秒）：", Location = new Point(20, 436), AutoSize = true };
+            _autoCountdown.Location = new Point(200, 432);
+            _autoCountdown.Size = new Size(90, 25);
+            _autoCountdown.Minimum = 1;
+            _autoCountdown.Maximum = 600;
+            _autoCountdown.Value = Math.Max(1, Math.Min(600, settings.CountdownSeconds));
+            var autoCountdownHint = new Label
+            {
+                Text = "自动 / 扫描轮次（默认 30）",
+                Location = new Point(300, 436),
+                Size = new Size(200, 22),
+                ForeColor = Color.DimGray
+            };
+
+            var manualCountdownLabel = new Label { Text = "立即备份倒计时（秒）：", Location = new Point(20, 468), AutoSize = true };
+            _manualCountdown.Location = new Point(200, 464);
+            _manualCountdown.Size = new Size(90, 25);
+            _manualCountdown.Minimum = 1;
+            _manualCountdown.Maximum = 600;
+            _manualCountdown.Value = Math.Max(1, Math.Min(600, settings.ManualCountdownSeconds));
+            var manualCountdownHint = new Label
+            {
+                Text = "手动 / 补备轮次（默认 15）",
+                Location = new Point(300, 468),
+                Size = new Size(200, 22),
+                ForeColor = Color.DimGray
+            };
+
+            var save = new Button { Text = "保存", Location = new Point(300, 505), Size = new Size(95, 30) };
             save.Click += (s, e) => Save();
 
-            var cancel = new Button { Text = "取消", Location = new Point(405, 418), Size = new Size(95, 30) };
+            var cancel = new Button { Text = "取消", Location = new Point(405, 505), Size = new Size(95, 30) };
             cancel.Click += (s, e) => Close();
 
             Controls.Add(_enabled);
@@ -138,6 +176,13 @@ namespace TiaV17Archive.Tray
             Controls.Add(unsavedLabel);
             Controls.Add(_unsavedMinutes);
             Controls.Add(hint);
+            Controls.Add(countdownSection);
+            Controls.Add(autoCountdownLabel);
+            Controls.Add(_autoCountdown);
+            Controls.Add(autoCountdownHint);
+            Controls.Add(manualCountdownLabel);
+            Controls.Add(_manualCountdown);
+            Controls.Add(manualCountdownHint);
             Controls.Add(save);
             Controls.Add(cancel);
         }
@@ -149,7 +194,8 @@ namespace TiaV17Archive.Tray
             try
             {
                 _settings.SaveSchedule(_enabled.Checked, time, (int)_cycle.Value, (int)_retry.Value, _onlyModified.Checked,
-                    (int)_scanInterval.Value, _unsavedWarn.Checked, (int)_unsavedMinutes.Value);
+                    (int)_scanInterval.Value, _unsavedWarn.Checked, (int)_unsavedMinutes.Value,
+                    (int)_autoCountdown.Value, (int)_manualCountdown.Value);
                 DialogResult = DialogResult.OK;
                 Close();
             }

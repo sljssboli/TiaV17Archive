@@ -11,6 +11,9 @@ namespace TiaV17Archive.Core
         public string BackupRoot { get; private set; }
         public int ScanIntervalMinute { get; private set; }
         public int CountdownSeconds { get; private set; }
+
+        /// <summary>手动（立即备份 / 未完成补备）轮次的倒计时秒数，默认 15。</summary>
+        public int ManualCountdownSeconds { get; private set; }
         public int RetryCount { get; private set; }
         public int RetryDelayMs { get; private set; }
         public int DeduplicationMinute { get; private set; }
@@ -49,7 +52,8 @@ namespace TiaV17Archive.Core
             {
                 BackupRoot = GetString("BackupRoot", @"D:\TIA_AutoBackup"),
                 ScanIntervalMinute = GetInt("ScanIntervalMinute", 30),
-                CountdownSeconds = GetInt("CountdownSeconds", 60),
+                CountdownSeconds = GetInt("CountdownSeconds", 30),
+                ManualCountdownSeconds = GetInt("ManualCountdownSeconds", 15),
                 RetryCount = GetInt("RetryCount", 2),
                 RetryDelayMs = GetInt("RetryDelayMs", 1500),
                 DeduplicationMinute = GetInt("DeduplicationMinute", 10),
@@ -102,6 +106,13 @@ namespace TiaV17Archive.Core
             // 需求文档 §9：倒计时配置不得允许为零秒。
             if (CountdownSeconds <= 0)
                 errors.Add("CountdownSeconds 必须大于 0，不允许零秒倒计时。");
+            else if (CountdownSeconds > 600)
+                errors.Add("CountdownSeconds 不能超过 600 秒。");
+
+            if (ManualCountdownSeconds <= 0)
+                errors.Add("ManualCountdownSeconds 必须大于 0，不允许零秒倒计时。");
+            else if (ManualCountdownSeconds > 600)
+                errors.Add("ManualCountdownSeconds 不能超过 600 秒。");
 
             if (ScanIntervalMinute <= 0)
                 errors.Add("ScanIntervalMinute 必须大于 0。");
@@ -156,7 +167,8 @@ namespace TiaV17Archive.Core
 
         /// <summary>写入 app.config 并同步到当前实例（界面保存用）。</summary>
         public void SaveSchedule(bool enabled, string time, int cycleHours, int retryMinutes, bool onlyWhenModified,
-            int scanIntervalMinutes, bool unsavedWarnEnabled, int unsavedWarnMinutes)
+            int scanIntervalMinutes, bool unsavedWarnEnabled, int unsavedWarnMinutes,
+            int countdownSeconds, int manualCountdownSeconds)
         {
             SetConfigValue("ScheduleEnabled", enabled ? "true" : "false");
             SetConfigValue("ScheduleTime", time);
@@ -166,6 +178,8 @@ namespace TiaV17Archive.Core
             SetConfigValue("ScanIntervalMinute", scanIntervalMinutes.ToString(CultureInfo.InvariantCulture));
             SetConfigValue("UnsavedWarnEnabled", unsavedWarnEnabled ? "true" : "false");
             SetConfigValue("UnsavedWarnMinutes", unsavedWarnMinutes.ToString(CultureInfo.InvariantCulture));
+            SetConfigValue("CountdownSeconds", countdownSeconds.ToString(CultureInfo.InvariantCulture));
+            SetConfigValue("ManualCountdownSeconds", manualCountdownSeconds.ToString(CultureInfo.InvariantCulture));
 
             ScheduleEnabled = enabled;
             ScheduleTime = time;
@@ -175,6 +189,8 @@ namespace TiaV17Archive.Core
             ScanIntervalMinute = scanIntervalMinutes;
             UnsavedWarnEnabled = unsavedWarnEnabled;
             UnsavedWarnMinutes = unsavedWarnMinutes;
+            CountdownSeconds = countdownSeconds;
+            ManualCountdownSeconds = manualCountdownSeconds;
         }
 
         private static void SetConfigValue(string key, string value)

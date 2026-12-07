@@ -50,6 +50,9 @@ namespace TiaV17Archive.Core
         /// <summary>仅处理这些工程（规范化路径）；为空表示不限制。用于"未完成补备"。</summary>
         public List<string> OnlyProjectPaths { get; set; }
 
+        /// <summary>本轮倒计时秒数；为空使用全局 CountdownSeconds。</summary>
+        public int? CountdownSeconds { get; set; }
+
         public ArchiveRoundOptions()
         {
             Trigger = "手动";
@@ -430,7 +433,9 @@ namespace TiaV17Archive.Core
                 {
                     ProjectName = snapshot.Name,
                     ProjectPath = projectPath,
-                    Seconds = _settings.CountdownSeconds,
+                    Seconds = options.CountdownSeconds.HasValue
+                        ? options.CountdownSeconds.Value
+                        : _settings.CountdownSeconds,
                     AllowImmediate = _settings.AllowImmediateArchive,
                     IsProjectModified = () =>
                     {

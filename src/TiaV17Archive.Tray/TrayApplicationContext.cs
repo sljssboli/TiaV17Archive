@@ -132,8 +132,8 @@ namespace TiaV17Archive.Tray
             _unsavedTimer.Start();
 
             _log.Info(string.Format(
-                "托盘程序已启动：扫描周期 {0} 分钟，倒计时 {1} 秒，备份目录 {2}",
-                settings.ScanIntervalMinute, settings.CountdownSeconds, settings.BackupRoot));
+                "托盘程序已启动：扫描周期 {0} 分钟，自动倒计时 {1} 秒，立即备份倒计时 {2} 秒，备份目录 {3}",
+                settings.ScanIntervalMinute, settings.CountdownSeconds, settings.ManualCountdownSeconds, settings.BackupRoot));
 
             TimeSpan tod;
             if (settings.ScheduleEnabled && settings.TryGetScheduleTimeOfDay(out tod))
@@ -244,12 +244,15 @@ namespace TiaV17Archive.Tray
 
                 ShowPreparing();
 
+                bool manual = IsManualTrigger(trigger);
+
                 var options = new ArchiveRoundOptions
                 {
                     Trigger = trigger,
                     CycleStartUtc = cycleStartUtc,
                     SkipAlreadyBackedUpInCycle = cycleStartUtc.HasValue,
                     OnlyBackupWhenModified = _settings.OnlyBackupWhenModified,
+                    CountdownSeconds = manual ? _settings.ManualCountdownSeconds : (int?)null,
                     OnlyProjectPaths = onlyProjects == null
                         ? null
                         : onlyProjects.Where(p => p != null && !string.IsNullOrEmpty(p.ProjectPath))
@@ -775,6 +778,11 @@ namespace TiaV17Archive.Tray
             {
                 ShowBalloon("打开修改记录失败：" + ex.Message);
             }
+        }
+
+        private static bool IsManualTrigger(string trigger)
+        {
+            return trigger != null && trigger.IndexOf("手动", StringComparison.Ordinal) >= 0;
         }
 
         private void ShowBalloon(string message, ToolTipIcon icon = ToolTipIcon.Info)
