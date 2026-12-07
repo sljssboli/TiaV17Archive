@@ -89,6 +89,7 @@ namespace TiaV17Archive.Tray
             var menu = new ContextMenuStrip();
             menu.Items.Add("立即备份", null, (s, e) => StartRound("手动", false));
             menu.Items.Add("定时备份设置…", null, (s, e) => OpenScheduleSettings());
+            menu.Items.Add("倒计时设置…", null, (s, e) => OpenCountdownSettings());
             menu.Items.Add("归档目录设置…", null, (s, e) => OpenTargetsSettings());
             menu.Items.Add("查看修改记录", null, (s, e) => OpenHistoryFolder());
             menu.Items.Add("打开备份目录", null, (s, e) => OpenPath(_targets.Config.Default, false));
@@ -715,6 +716,28 @@ namespace TiaV17Archive.Tray
                 ShowBalloon(string.Format(
                     "以下工程已超过 {0} 分钟未保存：{1}\r\nTIA 编辑时容易崩溃，请及时保存。",
                     threshold, names), ToolTipIcon.Warning);
+            }
+        }
+
+        private void OpenCountdownSettings()
+        {
+            try
+            {
+                using (var form = new CountdownSettingsForm(_settings))
+                {
+                    if (form.ShowDialog() == DialogResult.OK)
+                    {
+                        _log.Info("倒计时设置已更新：自动/扫描 " + _settings.CountdownSeconds
+                                  + " 秒，立即备份/补备 " + _settings.ManualCountdownSeconds + " 秒");
+                        ShowBalloon("倒计时已更新：自动 " + _settings.CountdownSeconds
+                                    + " 秒，立即备份 " + _settings.ManualCountdownSeconds + " 秒");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error("打开倒计时设置失败", ex);
+                ShowBalloon("打开倒计时设置失败：" + ex.Message);
             }
         }
 

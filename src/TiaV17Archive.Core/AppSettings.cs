@@ -167,8 +167,7 @@ namespace TiaV17Archive.Core
 
         /// <summary>写入 app.config 并同步到当前实例（界面保存用）。</summary>
         public void SaveSchedule(bool enabled, string time, int cycleHours, int retryMinutes, bool onlyWhenModified,
-            int scanIntervalMinutes, bool unsavedWarnEnabled, int unsavedWarnMinutes,
-            int countdownSeconds, int manualCountdownSeconds)
+            int scanIntervalMinutes, bool unsavedWarnEnabled, int unsavedWarnMinutes)
         {
             SetConfigValue("ScheduleEnabled", enabled ? "true" : "false");
             SetConfigValue("ScheduleTime", time);
@@ -178,8 +177,6 @@ namespace TiaV17Archive.Core
             SetConfigValue("ScanIntervalMinute", scanIntervalMinutes.ToString(CultureInfo.InvariantCulture));
             SetConfigValue("UnsavedWarnEnabled", unsavedWarnEnabled ? "true" : "false");
             SetConfigValue("UnsavedWarnMinutes", unsavedWarnMinutes.ToString(CultureInfo.InvariantCulture));
-            SetConfigValue("CountdownSeconds", countdownSeconds.ToString(CultureInfo.InvariantCulture));
-            SetConfigValue("ManualCountdownSeconds", manualCountdownSeconds.ToString(CultureInfo.InvariantCulture));
 
             ScheduleEnabled = enabled;
             ScheduleTime = time;
@@ -189,6 +186,14 @@ namespace TiaV17Archive.Core
             ScanIntervalMinute = scanIntervalMinutes;
             UnsavedWarnEnabled = unsavedWarnEnabled;
             UnsavedWarnMinutes = unsavedWarnMinutes;
+        }
+
+        /// <summary>单独保存倒计时设置（界面保存用）。</summary>
+        public void SaveCountdown(int countdownSeconds, int manualCountdownSeconds)
+        {
+            SetConfigValue("CountdownSeconds", countdownSeconds.ToString(CultureInfo.InvariantCulture));
+            SetConfigValue("ManualCountdownSeconds", manualCountdownSeconds.ToString(CultureInfo.InvariantCulture));
+
             CountdownSeconds = countdownSeconds;
             ManualCountdownSeconds = manualCountdownSeconds;
         }
