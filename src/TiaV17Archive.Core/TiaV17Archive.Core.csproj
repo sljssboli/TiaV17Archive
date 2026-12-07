@@ -16,6 +16,8 @@
   <ItemGroup>
     <!-- Core 不引用任何西门子程序集：所有 Openness 调用都在 TiaV17Archive.Host 的独立 AppDomain 中。 -->
     <Reference Include="System.Configuration" />
+    <Reference Include="System.DirectoryServices.AccountManagement" />
+    <Reference Include="System.DirectoryServices" />
   </ItemGroup>
 
 </Project>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.DirectoryServices.AccountManagement;
 using System.Linq;
 using System.Reflection;
 using System.Security.Principal;
@@ -31,6 +32,9 @@ namespace TiaV17Archive.Core
         public List<int> RunningMajors { get; private set; }
         public bool GroupExists { get; private set; }
         public bool GroupInCurrentToken { get; private set; }
+        /// <summary>当前账户是否为组成员（与登录令牌无关）；null 表示无法查询。</summary>
+        public bool? CurrentUserInGroup { get; private set; }
+        public List<string> GroupMembers { get; private set; }
         public List<WhitelistStatus> Whitelist { get; private set; }
 
         /// <summary>自检是否发现会导致 Attach 失败/弹授权窗的问题。</summary>
@@ -49,6 +53,7 @@ namespace TiaV17Archive.Core
                 ExecutablePath = executablePath,
                 InstalledVersions = OpennessVersionCatalog.Discover(),
                 RunningMajors = TiaProcessScanner.GetRunningPortalMajorVersions().OrderBy(m => m).ToList(),
+                GroupMembers = new List<string>(),
                 Whitelist = new List<WhitelistStatus>()
             };
 
@@ -76,6 +81,11 @@ namespace TiaV17Archive.Core
                 {
                     result.GroupInCurrentToken = false;
                 }
+            }
+
+            if (result.GroupExists)
+            {
+                result.CurrentUserInGroup = QueryGroupMembership(result.GroupMembers);
             }
 
             if (!string.IsNullOrEmpty(result.ExecutablePath))
@@ -143,19 +153,30 @@ namespace TiaV17Archive.Core
 
             sb.AppendLine("[2] Windows 安全组 " + OpennessGroupName);
             sb.AppendLine("  组是否存在：" + (GroupExists ? "是" : "否"));
+            sb.AppendLine("  组成员：" + (GroupMembers.Count == 0 ? "（无/无法读取）" : string.Join("、", GroupMembers)));
+            sb.AppendLine("  当前账户是否为组成员：" + FormatTriState(CurrentUserInGroup));
             sb.AppendLine("  当前登录令牌是否包含该组：" + (GroupInCurrentToken ? "是" : "否"));
+
             if (!GroupExists)
             {
                 sb.AppendLine("  → 组不存在：TIA Portal 的 Openness 组件可能未正确安装，请修复安装。");
             }
-            else if (!GroupInCurrentToken)
+            else if (GroupInCurrentToken)
             {
-                sb.AppendLine("  → Attach 会被 DENIED：账户不在该组，或加入后尚未重新登录。");
-                sb.AppendLine("     处理：把账户加入该组 → 注销并重新登录（或重新生成登录会话）→ 重启 TIA 与托盘程序。");
+                sb.AppendLine("  → 组已生效。TIA 进程也必须由同一账户启动。");
+            }
+            else if (CurrentUserInGroup == true)
+            {
+                sb.AppendLine("  → 账户已在组内，但当前登录令牌是加入组之前生成的，Attach 会被 DENIED。");
+                sb.AppendLine("     处理（无需再加组）：保存工程 → 注销并重新登录 → 重启 TIA 与托盘程序。");
+                sb.AppendLine("     远程桌面可直接注销后重连，不必重启机器：shutdown /l");
             }
             else
             {
-                sb.AppendLine("  → 组已生效。TIA 进程也必须由同一账户启动。");
+                sb.AppendLine("  → Attach 会被 DENIED：账户不在该组。");
+                sb.AppendLine("     处理（管理员 cmd）：");
+                sb.AppendLine("       net localgroup \"" + OpennessGroupName + "\" \"" + UserName + "\" /add");
+                sb.AppendLine("     然后保存工程 → 注销并重新登录（shutdown /l）→ 重启 TIA 与托盘程序。");
             }
             sb.AppendLine();
 
@@ -217,7 +238,9 @@ namespace TiaV17Archive.Core
             }
             else if (!GroupInCurrentToken)
             {
-                problems.Add("当前登录令牌不含 " + OpennessGroupName + " 组，Attach 会被 DENIED。");
+                problems.Add(CurrentUserInGroup == true
+                    ? "账户已在 " + OpennessGroupName + " 组内，但登录令牌未刷新：注销重登后生效。"
+                    : "当前账户不在 " + OpennessGroupName + " 组内，Attach 会被 DENIED：先加组再重新登录。");
             }
 
             List<int> notWhitelisted = Whitelist.Where(w => !w.Registered).Select(w => w.Major).ToList();
@@ -237,6 +260,63 @@ namespace TiaV17Archive.Core
                 var sid = (SecurityIdentifier)new NTAccount(OpennessGroupName).Translate(typeof(SecurityIdentifier));
                 groupExists = true;
                 return sid;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string FormatTriState(bool? value)
+        {
+            return value.HasValue ? (value.Value ? "是" : "否") : "无法查询";
+        }
+
+        /// <summary>查询组成员（与当前登录令牌无关），members 同时收集成员名。</summary>
+        private static bool? QueryGroupMembership(List<string> members)
+        {
+            try
+            {
+                using (var context = new PrincipalContext(ContextType.Machine))
+                using (GroupPrincipal group = GroupPrincipal.FindByIdentity(context, IdentityType.Name, OpennessGroupName))
+                {
+                    if (group == null)
+                    {
+                        return null;
+                    }
+
+                    SecurityIdentifier currentSid;
+                    using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                    {
+                        currentSid = identity.User;
+                    }
+
+                    if (currentSid == null)
+                    {
+                        return null;
+                    }
+
+                    bool matched = false;
+                    foreach (Principal member in group.GetMembers(true))
+                    {
+                        using (member)
+                        {
+                            string name = member.SamAccountName ?? member.Name;
+                            if (!string.IsNullOrEmpty(name) && !members.Contains(name))
+                            {
+                                members.Add(name);
+                            }
+
+                            var memberSid = member.Sid as SecurityIdentifier;
+                            if (!matched && memberSid != null && memberSid.Equals(currentSid))
+                            {
+                                matched = true;
+                            }
+                        }
+                    }
+
+                    return matched;
+                }
             }
             catch
             {

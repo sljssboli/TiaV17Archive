@@ -556,10 +556,16 @@ namespace TiaV17Archive.Tray
 
                 if (!check.GroupInCurrentToken)
                 {
-                    _log.Warn("Openness 自检：当前账户登录令牌不含 '" + OpennessSelfCheck.OpennessGroupName
-                              + "' 组，Attach 将被 DENIED。加入该组后必须注销并重新登录，再重启 TIA 与托盘程序。");
-                    ShowBalloon("Openness 安全组未生效：请把当前账户加入 '"
-                                + OpennessSelfCheck.OpennessGroupName + "' 组并重新登录（详见右键菜单「Openness 状态自检」）");
+                    bool alreadyMember = check.CurrentUserInGroup == true;
+                    string hint = alreadyMember
+                        ? "账户已在 '" + OpennessSelfCheck.OpennessGroupName + "' 组内，但登录令牌未刷新。"
+                          + "请保存工程后注销并重新登录（远程桌面可直接重连），再重启 TIA 与托盘程序。"
+                        : "当前账户不在 '" + OpennessSelfCheck.OpennessGroupName + "' 组内。"
+                          + "请先加组（或由管理员执行 net localgroup），再注销重新登录并重启 TIA 与托盘程序。";
+
+                    _log.Warn("Openness 自检：" + hint);
+                    ShowBalloon("Openness 安全组未生效：" + (alreadyMember ? "已在组内，需注销重新登录" : "需加入 '"
+                                + OpennessSelfCheck.OpennessGroupName + "' 组") + "（详见右键菜单「Openness 状态自检」）");
                 }
             }
             catch (Exception ex)
