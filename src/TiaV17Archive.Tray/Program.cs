@@ -11,9 +11,20 @@ namespace TiaV17Archive.Tray
         [STAThread]
         private static void Main()
         {
-            // 系统级互斥量：防止重复启动归档程序（需求文档 §8）。
+            // 全局互斥量：同一台线边机的多个 RDP/班次会话也只能运行一份，
+            // 避免两个进程同时写 archive-state.json / pending-backups.json。
             bool createdNew;
-            using (var mutex = new Mutex(true, @"TiaV17AutoArchiver", out createdNew))
+            Mutex mutex;
+            try
+            {
+                mutex = new Mutex(true, @"Global\TiaV17AutoArchiver", out createdNew);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                mutex = new Mutex(true, @"TiaV17AutoArchiver", out createdNew);
+            }
+
+            using (mutex)
             {
                 if (!createdNew)
                 {

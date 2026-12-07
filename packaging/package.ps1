@@ -112,6 +112,10 @@ TIA Portal 工程自动归档工具 v__VERSION__（win-x64）
   - 扫描周期默认 30 分钟，可在「定时备份设置」中修改，保存后立即生效。
   - 工程持续未保存超过 5 分钟会弹气泡提醒（默认开启，可在设置中关闭或调整阈值）。
   - 归档与日志默认在 D:\TIA_AutoBackup 与程序目录 logs\ 下，可在设置中修改。
+  - 未完成备份队列保存在 %ProgramData%\TiaV17Archive\pending-backups.json，换班/重启后仍会提醒。
+  - 每个工程至少保留最近一次成功归档；旧包按 RetentionDay 清理（可用 CleanupDryRun 预演）。
+  - 支持 \\server\share 形式的 UNC 备份目录；读不到剩余空间时默认继续并记录 WARN。
+  - 归档进行中退出会提示“等待完成 / 强制退出 / 取消”；强制退出后下次启动会提示检查不完整包。
 '@
 $usage = $usage.Replace('__VERSION__', $versionText)
 $usagePath = Join-Path $stageDir '使用说明.txt'

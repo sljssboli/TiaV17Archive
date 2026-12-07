@@ -46,6 +46,12 @@ namespace TiaV17Archive.Core
         /// <summary>未保存提醒的超时阈值（分钟）。</summary>
         public int UnsavedWarnMinutes { get; private set; }
 
+        /// <summary>无法读取磁盘剩余空间时是否继续归档（UNC 共享盘检测失败时避免误阻断）。</summary>
+        public bool DiskSpaceCheckFailOpen { get; private set; }
+
+        /// <summary>清理预演：只记录将要删除的文件，不真正删除。</summary>
+        public bool CleanupDryRun { get; private set; }
+
         public static AppSettings Load()
         {
             return new AppSettings
@@ -68,7 +74,9 @@ namespace TiaV17Archive.Core
                 PendingPollSeconds = GetInt("PendingPollSeconds", 15),
                 OnlyBackupWhenModified = GetBool("OnlyBackupWhenModified", false),
                 UnsavedWarnEnabled = GetBool("UnsavedWarnEnabled", true),
-                UnsavedWarnMinutes = GetInt("UnsavedWarnMinutes", 5)
+                UnsavedWarnMinutes = GetInt("UnsavedWarnMinutes", 5),
+                DiskSpaceCheckFailOpen = GetBool("DiskSpaceCheckFailOpen", true),
+                CleanupDryRun = GetBool("CleanupDryRun", false)
             };
         }
 

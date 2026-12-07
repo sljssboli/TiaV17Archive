@@ -87,6 +87,37 @@ namespace TiaV17Archive.Core
             return state != null && state.LastSuccessUtc >= cycleStartUtc;
         }
 
+        /// <summary>曾经成功归档过的目录，清理时不能因为规则改了就把旧目录漏掉。</summary>
+        public List<string> GetKnownArchiveDirectories()
+        {
+            lock (_gate)
+            {
+                return _data.Projects
+                    .Where(p => !string.IsNullOrEmpty(p.LastArchiveFile))
+                    .Select(p =>
+                    {
+                        try { return Path.GetDirectoryName(p.LastArchiveFile); }
+                        catch { return null; }
+                    })
+                    .Where(p => !string.IsNullOrEmpty(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+
+        /// <summary>每个工程最近一次成功归档的完整路径，清理时永不删除。</summary>
+        public HashSet<string> GetLastArchivePaths()
+        {
+            lock (_gate)
+            {
+                return new HashSet<string>(
+                    _data.Projects
+                        .Where(p => !string.IsNullOrEmpty(p.LastArchiveFile))
+                        .Select(p => p.LastArchiveFile),
+                    StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
         public void RecordSuccess(string projectPath, string projectName, DateTime utcNow,
             DateTime? lastModifiedUtc, string lastModifiedBy, string archiveFile)
         {

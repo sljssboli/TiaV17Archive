@@ -31,6 +31,9 @@ namespace TiaV17Archive.Core
         public string ProjectPath { get; set; }
         public int PortalMajorVersion { get; set; }
         public string Reason { get; set; }
+
+        /// <summary>是否已经真正执行过归档尝试（用于设置补备重试间隔）。</summary>
+        public bool Attempted { get; set; }
     }
 
     /// <summary>一轮归档的可选策略（定时/手动/重试）。</summary>
@@ -52,6 +55,9 @@ namespace TiaV17Archive.Core
 
         /// <summary>本轮倒计时秒数；为空使用全局 CountdownSeconds。</summary>
         public int? CountdownSeconds { get; set; }
+
+        /// <summary>手动/补备轮次强制归档：忽略“仅修改后备份”和去重窗口。</summary>
+        public bool Force { get; set; }
 
         public ArchiveRoundOptions()
         {
@@ -78,7 +84,12 @@ namespace TiaV17Archive.Core
         private readonly ArchiveStateStore _state;
         private readonly ProjectHistoryStore _history;
         private readonly OpennessHostPool _hostPool;
+        private readonly PendingBackupStore _pendingStore;
+        private readonly ArchiveInterruptionMarker _interruptionMarker;
         private readonly object _dedupGate = new object();
+        private readonly object _cleanupGate = new object();
+        private readonly HashSet<string> _roundTargetDirectories =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _lastSuccess =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private int _roundRunning;
@@ -86,7 +97,9 @@ namespace TiaV17Archive.Core
         public TiaArchiveService(AppSettings settings, ArchiveTargetResolver targets, Logger log, AlertSink alert,
             IArchiveCountdown countdown, IArchiveProgress progress,
             ArchiveStateStore state, ProjectHistoryStore history,
-            OpennessHostPool hostPool = null)
+            OpennessHostPool hostPool = null,
+            PendingBackupStore pendingStore = null,
+            ArchiveInterruptionMarker interruptionMarker = null)
         {
             _settings = settings;
             _targets = targets;
@@ -97,6 +110,8 @@ namespace TiaV17Archive.Core
             _state = state;
             _history = history;
             _hostPool = hostPool ?? new OpennessHostPool(log);
+            _pendingStore = pendingStore;
+            _interruptionMarker = interruptionMarker;
         }
 
         /// <summary>预热运行中版本的宿主，降低首次点击的响应延迟。</summary>
@@ -161,12 +176,17 @@ namespace TiaV17Archive.Core
             var summary = new ArchiveRoundSummary();
             _log.Info("===== 本轮归档开始（触发方式=" + options.Trigger + "）=====");
 
+            lock (_cleanupGate)
+            {
+                _roundTargetDirectories.Clear();
+            }
+
             try
             {
                 List<OpennessVersion> versions = OpennessVersionCatalog.Discover();
                 if (versions.Count == 0)
                 {
-                    _log.Warn("本机未发现任何 Openness 安装，本轮结束");
+                    LogNoBackupTarget(options, "本机未发现任何 Openness 安装，本轮未备份任何工程");
                     return summary;
                 }
 
@@ -179,7 +199,7 @@ namespace TiaV17Archive.Core
 
                 if (versions.Count == 0)
                 {
-                    _log.Info("没有正在运行的 TIA Portal 实例，本轮结束");
+                    LogNoBackupTarget(options, "没有正在运行的 TIA Portal 实例，本轮未备份任何工程");
                     return summary;
                 }
 
@@ -196,13 +216,23 @@ namespace TiaV17Archive.Core
 
                     ProcessVersion(version, options, summary, cancellationToken);
                 }
-
-                CleanupOldArchives();
             }
             catch (Exception ex)
             {
                 summary.FailedCount++;
                 _log.Error("主流程致命异常", ex);
+            }
+            finally
+            {
+                // 即使没有运行中的 TIA，也要执行清理；否则保留策略永远不生效。
+                try
+                {
+                    CleanupOldArchives();
+                }
+                catch (Exception ex)
+                {
+                    _log.Error("清理旧归档异常", ex);
+                }
             }
 
             _log.Info(string.Format(
@@ -210,6 +240,40 @@ namespace TiaV17Archive.Core
                 summary.ArchivedCount, summary.SkippedCount, summary.FailedCount, summary.CancelledCount));
 
             return summary;
+        }
+
+        private void LogNoBackupTarget(ArchiveRoundOptions options, string message)
+        {
+            // 扫描轮次默认 30 分钟一次，没开 TIA 是常态，不应用 WARN 刷屏。
+            bool scanning = options.Trigger != null
+                            && options.Trigger.IndexOf("扫描", StringComparison.Ordinal) >= 0;
+            if (scanning)
+            {
+                _log.Info(message);
+            }
+            else
+            {
+                _log.Warn(message);
+            }
+        }
+
+        /// <summary>定时维护入口：清理旧归档。归档进行中时跳过，避免和正在写入的包冲突。</summary>
+        public void RunCleanup()
+        {
+            if (IsRoundRunning)
+            {
+                _log.Info("归档进行中，跳过本次定时清理");
+                return;
+            }
+
+            try
+            {
+                CleanupOldArchives();
+            }
+            catch (Exception ex)
+            {
+                _log.Error("定时清理异常", ex);
+            }
         }
 
         private void ProcessVersion(OpennessVersion version, ArchiveRoundOptions options,
@@ -282,7 +346,7 @@ namespace TiaV17Archive.Core
                 if (!AttachWithRetry(host, process.Id, tag))
                 {
                     summary.FailedCount++;
-                    AddPending(summary, null, process.ProjectFilePath, version.Major, "Attach 失败");
+                    AddPending(summary, null, process.ProjectFilePath, version.Major, "Attach 失败", options.Trigger, false);
                     return;
                 }
 
@@ -295,7 +359,8 @@ namespace TiaV17Archive.Core
                     string error = snapshot == null ? "读取工程信息失败" : snapshot.Error;
                     _log.Error(tag + " 无法读取工程信息：" + error);
                     _alert.Raise("ProjectReadFailed", tag + " 无法读取工程信息：" + error);
-                    AddPending(summary, snapshot, process.ProjectFilePath, version.Major, "无法读取工程信息：" + error);
+                    AddPending(summary, snapshot, process.ProjectFilePath, version.Major, "无法读取工程信息：" + error,
+                        options.Trigger, false);
                     return;
                 }
 
@@ -314,6 +379,11 @@ namespace TiaV17Archive.Core
                     resolution.Matched ? "「" + resolution.RuleName + "」" : "未命中任何规则，使用默认目录",
                     targetDirectory));
 
+                lock (_cleanupGate)
+                {
+                    _roundTargetDirectories.Add(targetDirectory);
+                }
+
                 // 追加需求：本周期内已成功备份、且未再修改的工程直接跳过。
                 if (options.SkipAlreadyBackedUpInCycle && options.CycleStartUtc.HasValue
                     && _state != null && _state.WasBackedUpSince(projectPath, options.CycleStartUtc.Value))
@@ -330,6 +400,7 @@ namespace TiaV17Archive.Core
                         _log.Info(tag + " 本周期内已成功备份且未修改，跳过");
                         _history.Append(snapshot.Name, projectPath, "本周期已备份跳过",
                             snapshot.LastModifiedUtc, snapshot.LastModifiedBy, null, DateTime.Now);
+                        _pendingStore?.RecordSuccess(projectPath);
                         return;
                     }
 
@@ -350,8 +421,8 @@ namespace TiaV17Archive.Core
                     }
                 }
 
-                // 追加需求：仅当工程自上次备份后被修改过才备份。
-                if (options.OnlyBackupWhenModified && _state != null)
+                // 追加需求：仅当工程自上次备份后被修改过才备份；手动/补备 Force 时忽略。
+                if (options.OnlyBackupWhenModified && !options.Force && _state != null)
                 {
                     ProjectBackupState previous = _state.GetProject(projectPath);
                     if (previous != null && previous.LastModifiedUtc.HasValue && snapshot.LastModifiedUtc.HasValue
@@ -362,6 +433,7 @@ namespace TiaV17Archive.Core
                             tag, snapshot.LastModifiedUtc.Value.ToLocalTime()));
                         _history.Append(snapshot.Name, projectPath, "未修改跳过",
                             snapshot.LastModifiedUtc, snapshot.LastModifiedBy, null, DateTime.Now);
+                        _pendingStore?.RecordSuccess(projectPath);
                         return;
                     }
 
@@ -379,7 +451,8 @@ namespace TiaV17Archive.Core
                 {
                     summary.FailedCount++;
                     _alert.Raise("ProjectStateUnknown", tag + " 无法读取工程保存状态，按未保存处理，跳过归档");
-                    AddPending(summary, snapshot, projectPath, version.Major, "无法读取工程保存状态");
+                    AddPending(summary, snapshot, projectPath, version.Major, "无法读取工程保存状态",
+                        options.Trigger, false);
                     return;
                 }
 
@@ -387,11 +460,12 @@ namespace TiaV17Archive.Core
                 {
                     summary.SkippedCount++;
                     _alert.Raise("ProjectUnsaved", tag + " 工程存在未保存修改，跳过归档；请工程师保存后重试");
-                    AddPending(summary, snapshot, projectPath, version.Major, "工程存在未保存修改");
+                    AddPending(summary, snapshot, projectPath, version.Major, "工程存在未保存修改",
+                        options.Trigger, false);
                     return;
                 }
 
-                if (IsDuplicate(projectPath))
+                if (!options.Force && IsDuplicate(projectPath))
                 {
                     // 工程在去重窗口内被修改过时，必须重新归档（否则"改完再备份"会被跳过）。
                     bool modifiedSinceLastBackup = false;
@@ -409,6 +483,7 @@ namespace TiaV17Archive.Core
                     {
                         summary.SkippedCount++;
                         _log.Info(tag + " " + _settings.DeduplicationMinute + " 分钟内已成功归档相同工程，跳过");
+                        _pendingStore?.RecordSuccess(projectPath);
                         return;
                     }
 
@@ -418,12 +493,16 @@ namespace TiaV17Archive.Core
                 if (!EnsureBackupDirectory(targetDirectory))
                 {
                     summary.FailedCount++;
+                    AddPending(summary, snapshot, projectPath, version.Major,
+                        "备份目录不可用：" + targetDirectory, options.Trigger, true);
                     return;
                 }
 
                 if (!EnsureFreeSpace(targetDirectory))
                 {
                     summary.FailedCount++;
+                    AddPending(summary, snapshot, projectPath, version.Major,
+                        "备份盘空间不足或无法检查：" + targetDirectory, options.Trigger, true);
                     return;
                 }
 
@@ -464,7 +543,8 @@ namespace TiaV17Archive.Core
                 {
                     summary.CancelledCount++;
                     _alert.Raise("ProjectBecameModified", tag + " 倒计时期间工程重新进入未保存状态，已中止归档");
-                    AddPending(summary, snapshot, projectPath, version.Major, "倒计时期间工程被修改");
+                    AddPending(summary, snapshot, projectPath, version.Major, "倒计时期间工程被修改",
+                        options.Trigger, false);
                     return;
                 }
 
@@ -475,7 +555,8 @@ namespace TiaV17Archive.Core
                 {
                     summary.FailedCount++;
                     _alert.Raise("ProjectStateUnknown", tag + " 倒计时结束后无法读取工程保存状态，中止归档");
-                    AddPending(summary, snapshot, projectPath, version.Major, "倒计时结束后无法读取保存状态");
+                    AddPending(summary, snapshot, projectPath, version.Major, "倒计时结束后无法读取保存状态",
+                        options.Trigger, false);
                     return;
                 }
 
@@ -483,7 +564,8 @@ namespace TiaV17Archive.Core
                 {
                     summary.CancelledCount++;
                     _alert.Raise("ProjectBecameModified", tag + " 倒计时结束后检测到工程未保存修改，中止归档");
-                    AddPending(summary, snapshot, projectPath, version.Major, "倒计时结束后工程未保存");
+                    AddPending(summary, snapshot, projectPath, version.Major, "倒计时结束后工程未保存",
+                        options.Trigger, false);
                     return;
                 }
 
@@ -491,12 +573,13 @@ namespace TiaV17Archive.Core
                 {
                     summary.CancelledCount++;
                     _log.Warn(tag + " 收到取消信号，归档中止");
-                    AddPending(summary, snapshot, projectPath, version.Major, "收到取消信号");
+                    AddPending(summary, snapshot, projectPath, version.Major, "收到取消信号",
+                        options.Trigger, false);
                     return;
                 }
 
                 ArchiveProject(host, tag, snapshot, projectPath, process.Id, archiveExtension,
-                    targetDirectory, version, summary);
+                    targetDirectory, version, summary, options.Trigger);
             }
             catch (OperationCanceledException)
             {
@@ -507,6 +590,8 @@ namespace TiaV17Archive.Core
             {
                 summary.FailedCount++;
                 _log.Error(tag + " 归档过程异常", ex);
+                AddPending(summary, null, process.ProjectFilePath, version.Major,
+                    "归档过程异常：" + ex.Message, options.Trigger, true);
             }
             finally
             {
@@ -570,7 +655,7 @@ namespace TiaV17Archive.Core
 
         private void ArchiveProject(IOpennessHost host, string tag, ProjectSnapshot snapshot, string projectPath,
             int processId, string archiveExtension, string targetDirectory, OpennessVersion version,
-            ArchiveRoundSummary summary)
+            ArchiveRoundSummary summary, string trigger)
         {
             string projectName = snapshot.Name;
 
@@ -578,6 +663,8 @@ namespace TiaV17Archive.Core
             if (!TryResolveArchiveBaseName(projectName, processId, tag, targetDirectory, archiveExtension, out archiveBaseName))
             {
                 summary.FailedCount++;
+                AddPending(summary, snapshot, projectPath, version.Major,
+                    "归档文件名冲突且后缀已用尽", trigger, true);
                 return;
             }
 
@@ -620,6 +707,8 @@ namespace TiaV17Archive.Core
                     GetSnapshot = tracker.Snapshot
                 });
 
+                _interruptionMarker?.Begin(outputFilePath, projectName, DateTime.UtcNow);
+
                 try
                 {
                     result = host.Archive(targetDirectory, archiveBaseName + archiveExtension, modeName);
@@ -643,6 +732,7 @@ namespace TiaV17Archive.Core
 
                     monitorCancellation.Cancel();
                     try { monitor.Wait(3000); } catch { }
+                    _interruptionMarker?.End();
                 }
             }
 
@@ -666,7 +756,8 @@ namespace TiaV17Archive.Core
             {
                 _log.Error(string.Format("{0} 归档调用失败：{1}: {2}", tag, result.ErrorType, result.ErrorMessage));
                 _alert.Raise("ArchiveCallException", tag + " 归档调用失败：" + result.ErrorMessage);
-                AddPending(summary, snapshot, projectPath, version.Major, "归档调用失败：" + result.ErrorMessage);
+                AddPending(summary, snapshot, projectPath, version.Major, "归档调用失败：" + result.ErrorMessage,
+                    trigger, true);
                 summary.FailedCount++;
                 return;
             }
@@ -679,7 +770,7 @@ namespace TiaV17Archive.Core
                 _log.Error(string.Format("{0} 归档调用结束，但未找到归档文件（预期 {1}{2}）",
                     tag, archiveBaseName, archiveExtension));
                 _alert.Raise("OutputMissing", tag + " 归档文件缺失");
-                AddPending(summary, snapshot, projectPath, version.Major, "归档文件缺失");
+                AddPending(summary, snapshot, projectPath, version.Major, "归档文件缺失", trigger, true);
                 summary.FailedCount++;
                 return;
             }
@@ -692,7 +783,7 @@ namespace TiaV17Archive.Core
                 _log.Error(string.Format("{0} 归档文件无效：{1}（存在={2}，大小={3} 字节）",
                     tag, archivePath, archiveFile.Exists, size));
                 _alert.Raise("OutputEmpty", tag + " 归档文件为空或不存在");
-                AddPending(summary, snapshot, projectPath, version.Major, "归档文件为空或不存在");
+                AddPending(summary, snapshot, projectPath, version.Major, "归档文件为空或不存在", trigger, true);
                 summary.FailedCount++;
                 return;
             }
@@ -706,7 +797,7 @@ namespace TiaV17Archive.Core
                 _log.Error(string.Format("{0} 归档文件大小仍在变化（{1} -> {2} 字节），疑似部分写入：{3}",
                     tag, size, sizeAfterWait, archivePath));
                 _alert.Raise("OutputUnstable", tag + " 归档文件疑似部分写入");
-                AddPending(summary, snapshot, projectPath, version.Major, "归档文件疑似部分写入");
+                AddPending(summary, snapshot, projectPath, version.Major, "归档文件疑似部分写入", trigger, true);
                 summary.FailedCount++;
                 return;
             }
@@ -717,7 +808,7 @@ namespace TiaV17Archive.Core
                     "{0} 归档期间检测到工程保存状态变化；归档文件保留：{1}（{2:N0} 字节）",
                     tag, archivePath, sizeAfterWait));
                 _alert.Raise("ArchiveInterrupted", tag + " 归档期间工程保存状态变化，归档结果不可信");
-                AddPending(summary, snapshot, projectPath, version.Major, "归档期间工程保存状态变化");
+                AddPending(summary, snapshot, projectPath, version.Major, "归档期间工程保存状态变化", trigger, true);
                 summary.FailedCount++;
                 return;
             }
@@ -741,10 +832,11 @@ namespace TiaV17Archive.Core
             }
 
             RecordSuccess(projectPath);
+            _pendingStore?.RecordSuccess(projectPath);
         }
 
-        private static void AddPending(ArchiveRoundSummary summary, ProjectSnapshot snapshot,
-            string projectPath, int portalMajor, string reason)
+        private void AddPending(ArchiveRoundSummary summary, ProjectSnapshot snapshot,
+            string projectPath, int portalMajor, string reason, string trigger, bool attempted)
         {
             if (summary == null)
             {
@@ -761,13 +853,17 @@ namespace TiaV17Archive.Core
                 }
             }
 
-            summary.Pending.Add(new PendingProjectInfo
+            var info = new PendingProjectInfo
             {
                 ProjectName = snapshot == null ? null : snapshot.Name,
                 ProjectPath = path,
                 PortalMajorVersion = portalMajor,
-                Reason = reason
-            });
+                Reason = reason,
+                Attempted = attempted
+            };
+
+            summary.Pending.Add(info);
+            _pendingStore?.RecordFailure(info, trigger, _settings.PendingRetryMinutes, attempted, DateTime.UtcNow);
         }
 
         private void MonitorProjectStateDuringArchive(IOpennessHost host, CancellationToken token, Action onChanged)
@@ -878,28 +974,34 @@ namespace TiaV17Archive.Core
 
         private bool EnsureFreeSpace(string targetDirectory)
         {
-            try
-            {
-                string root = Path.GetPathRoot(Path.GetFullPath(targetDirectory));
-                var drive = new DriveInfo(root);
-                long freeMegabytes = drive.AvailableFreeSpace / (1024L * 1024L);
+            long? freeBytes = DiskSpaceHelper.GetAvailableBytes(targetDirectory);
 
-                if (freeMegabytes < _settings.MinFreeDiskMegabytes)
+            if (!freeBytes.HasValue)
+            {
+                string message = "无法读取备份盘剩余空间（UNC 共享盘离线、权限不足或路径不可用）：" + targetDirectory;
+                _log.Warn(message);
+
+                if (!_settings.DiskSpaceCheckFailOpen)
                 {
-                    _log.Error(string.Format("备份盘剩余空间不足：{0} MB，阈值 {1} MB", freeMegabytes, _settings.MinFreeDiskMegabytes));
-                    _alert.Raise("DiskSpaceInsufficient", string.Format("备份盘剩余空间不足：{0} MB（阈值 {1} MB）", freeMegabytes, _settings.MinFreeDiskMegabytes));
+                    _alert.Raise("DiskCheckFailed", message);
                     return false;
                 }
 
-                _log.Info(string.Format("备份盘剩余空间：{0} MB（阈值 {1} MB）", freeMegabytes, _settings.MinFreeDiskMegabytes));
+                _log.Warn("DiskSpaceCheckFailOpen=true，继续归档；若共享盘实际不可写，归档调用会失败并进入补备队列。");
                 return true;
             }
-            catch (Exception ex)
+
+            long freeMegabytes = freeBytes.Value / (1024L * 1024L);
+
+            if (freeMegabytes < _settings.MinFreeDiskMegabytes)
             {
-                _log.Error("检查磁盘空间失败", ex);
-                _alert.Raise("DiskCheckFailed", "检查磁盘空间失败：" + ex.Message);
+                _log.Error(string.Format("备份盘剩余空间不足：{0} MB，阈值 {1} MB", freeMegabytes, _settings.MinFreeDiskMegabytes));
+                _alert.Raise("DiskSpaceInsufficient", string.Format("备份盘剩余空间不足：{0} MB（阈值 {1} MB）", freeMegabytes, _settings.MinFreeDiskMegabytes));
                 return false;
             }
+
+            _log.Info(string.Format("备份盘剩余空间：{0} MB（阈值 {1} MB）", freeMegabytes, _settings.MinFreeDiskMegabytes));
+            return true;
         }
 
         private string LocateArchiveOutput(string targetDirectory, string archiveBaseName, string archiveExtension, out string locateMethod)
@@ -947,14 +1049,50 @@ namespace TiaV17Archive.Core
                 return;
             }
 
-            // 需求文档 §12：清理按目录独立计算，不同线体目录互不影响。
-            foreach (string directory in _targets.AllTargetDirectories())
+            lock (_cleanupGate)
             {
-                CleanupDirectory(directory);
+                var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (string directory in _targets.AllTargetDirectories())
+                {
+                    AddDirectory(directories, directory);
+                }
+
+                // 本轮实际解析出的目录：覆盖 {ProjectName} 等规则展开后的真实路径。
+                foreach (string directory in _roundTargetDirectories)
+                {
+                    AddDirectory(directories, directory);
+                }
+
+                // 规则改过之后，旧目录仍然要清理。
+                if (_state != null)
+                {
+                    foreach (string directory in _state.GetKnownArchiveDirectories())
+                    {
+                        AddDirectory(directories, directory);
+                    }
+                }
+
+                HashSet<string> protectedPaths = _state == null
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    : _state.GetLastArchivePaths();
+
+                foreach (string directory in directories)
+                {
+                    CleanupDirectory(directory, protectedPaths);
+                }
             }
         }
 
-        private void CleanupDirectory(string directory)
+        private static void AddDirectory(HashSet<string> directories, string directory)
+        {
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                directories.Add(directory);
+            }
+        }
+
+        private void CleanupDirectory(string directory, HashSet<string> protectedPaths)
         {
             if (!Directory.Exists(directory))
             {
@@ -963,9 +1101,8 @@ namespace TiaV17Archive.Core
 
             try
             {
-                var files = Directory.GetFiles(directory, "*.zap*", SearchOption.TopDirectoryOnly)
+                List<FileInfo> files = Directory.GetFiles(directory, "*.zap*", SearchOption.TopDirectoryOnly)
                     .Select(path => new FileInfo(path))
-                    .OrderByDescending(file => file.LastWriteTime)
                     .ToList();
 
                 if (files.Count == 0)
@@ -973,18 +1110,30 @@ namespace TiaV17Archive.Core
                     return;
                 }
 
-                DateTime cutoff = DateTime.Now.AddDays(-_settings.RetentionDay);
+                List<FileInfo> expired = ArchiveRetention.SelectExpired(
+                    files, _settings.RetentionDay, protectedPaths, DateTime.Now);
 
-                foreach (var file in files.Skip(1))
+                if (expired.Count == 0)
                 {
-                    if (file.LastWriteTime >= cutoff)
-                    {
-                        continue;
-                    }
+                    return;
+                }
 
+                if (_settings.CleanupDryRun)
+                {
+                    foreach (FileInfo file in expired)
+                    {
+                        _log.Info("清理预演：将删除旧归档 " + file.FullName);
+                    }
+                    return;
+                }
+
+                int deleted = 0;
+                foreach (FileInfo file in expired)
+                {
                     try
                     {
                         file.Delete();
+                        deleted++;
                         _log.Info("已清理旧归档：" + file.FullName);
                     }
                     catch (Exception ex)
@@ -993,6 +1142,9 @@ namespace TiaV17Archive.Core
                         _alert.Raise("CleanupFailed", "清理旧归档失败：" + file.FullName + "，" + ex.Message);
                     }
                 }
+
+                _log.Info(string.Format("目录清理完成：{0}，保留 {1}，删除 {2}",
+                    directory, files.Count - deleted, deleted));
             }
             catch (Exception ex)
             {

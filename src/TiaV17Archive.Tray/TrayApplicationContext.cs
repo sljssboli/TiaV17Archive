@@ -22,6 +22,8 @@ namespace TiaV17Archive.Tray
         private readonly ArchiveTargetResolver _targets;
         private readonly ArchiveStateStore _state;
         private readonly ProjectHistoryStore _history;
+        private readonly PendingBackupStore _pendingStore;
+        private readonly ArchiveInterruptionMarker _interruptionMarker;
         private readonly TiaArchiveService _service;
         private PreparingForm _preparingForm;
         private readonly Form _uiControl;
@@ -30,6 +32,7 @@ namespace TiaV17Archive.Tray
         private readonly System.Timers.Timer _scheduleTimer;
         private readonly System.Windows.Forms.Timer _pendingTimer;
         private readonly System.Timers.Timer _unsavedTimer;
+        private readonly System.Timers.Timer _maintenanceTimer;
         private readonly Dictionary<string, DateTime> _dirtySince =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _dirtyWarnedAt =
@@ -41,9 +44,10 @@ namespace TiaV17Archive.Tray
         private Task _runningTask;
 
         private PendingBackupForm _pendingForm;
-        private List<PendingProjectInfo> _pendingProjects = new List<PendingProjectInfo>();
-        private DateTime _lastPendingAttempt = DateTime.MinValue;
         private int _pendingBusy;
+        private bool _exitWhenRoundCompletes;
+        private bool _exitAfterRound;
+        private bool _forceExit;
 
         public TrayApplicationContext(AppSettings settings, Logger log, AlertSink alerts)
         {
@@ -66,6 +70,11 @@ namespace TiaV17Archive.Tray
             _targets = new ArchiveTargetResolver(targetsPath, settings.BackupRoot, log);
             _state = new ArchiveStateStore(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "archive-state.json"));
             _history = new ProjectHistoryStore(Path.GetDirectoryName(log.CurrentLogFilePath), log);
+            _pendingStore = new PendingBackupStore(AppPaths.PendingFilePath, log);
+            _interruptionMarker = new ArchiveInterruptionMarker(AppPaths.InterruptionFilePath, log);
+
+            _log.Info("运行期数据目录：" + AppPaths.DataDirectory
+                      + "；未完成备份队列：" + _pendingStore.FilePath);
 
             _log.Info(string.Format("归档目录配置：{0}，默认目录 {1}，规则 {2} 条，按工程名分目录={3}",
                 targetsPath, _targets.Config.Default,
@@ -75,7 +84,9 @@ namespace TiaV17Archive.Tray
             _service = new TiaArchiveService(settings, _targets, log, alerts,
                 new WinFormsCountdown(_uiControl, log, ClosePreparing),
                 new WinFormsArchiveProgress(_uiControl),
-                _state, _history);
+                _state, _history,
+                pendingStore: _pendingStore,
+                interruptionMarker: _interruptionMarker);
 
             // 后台预热 Openness 宿主，避免第一次点击时等待数秒。
             Task.Run(() => _service.WarmUpHosts());
@@ -98,7 +109,7 @@ namespace TiaV17Archive.Tray
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(autoStartItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("退出", null, (s, e) => ExitThread());
+            menu.Items.Add("退出", null, (s, e) => RequestExit());
             menu.Opening += (s, e) => autoStartItem.Checked = StartupRegistration.IsEnabled();
 
             _notifyIcon = new NotifyIcon
@@ -132,6 +143,11 @@ namespace TiaV17Archive.Tray
             _unsavedTimer.Elapsed += (s, e) => CheckUnsavedProjects();
             _unsavedTimer.Start();
 
+            // 保留清理不能只依赖“有 TIA 打开的归档轮次”，否则长期不打开 TIA 时旧包会撑满磁盘。
+            _maintenanceTimer = new System.Timers.Timer(6 * 60 * 60 * 1000.0) { AutoReset = true };
+            _maintenanceTimer.Elapsed += (s, e) => _service.RunCleanup();
+            _maintenanceTimer.Start();
+
             _log.Info(string.Format(
                 "托盘程序已启动：扫描周期 {0} 分钟，自动倒计时 {1} 秒，立即备份倒计时 {2} 秒，备份目录 {3}",
                 settings.ScanIntervalMinute, settings.CountdownSeconds, settings.ManualCountdownSeconds, settings.BackupRoot));
@@ -149,6 +165,31 @@ namespace TiaV17Archive.Tray
             }
 
             ShowBalloon("TIA 自动归档已启动");
+
+            CheckInterruptedArchive();
+            HandlePending(null);
+
+            // 启动后先做一次旧包清理，不依赖“有 TIA 打开的归档轮次”。
+            Task.Run(() => _service.RunCleanup());
+        }
+
+        private void CheckInterruptedArchive()
+        {
+            ArchiveInterruptionData interrupted;
+            if (!_interruptionMarker.TryRead(out interrupted))
+            {
+                return;
+            }
+
+            string message = string.Format(
+                "上次归档可能被中断，包可能不完整：{0}（工程 {1}，开始于 {2:yyyy-MM-dd HH:mm:ss}）。请检查后再使用该包。",
+                interrupted.ArchiveFilePath,
+                string.IsNullOrEmpty(interrupted.ProjectName) ? "未知" : interrupted.ProjectName,
+                interrupted.StartedUtc.ToLocalTime());
+
+            _log.Warn(message);
+            ShowBalloon(message, ToolTipIcon.Warning);
+            _interruptionMarker.Clear();
         }
 
         private void CheckSchedule()
@@ -205,11 +246,11 @@ namespace TiaV17Archive.Tray
             }
         }
 
-        private void StartRound(string trigger, bool scheduled)
+        private bool StartRound(string trigger, bool scheduled)
         {
             // 定时/扫描轮次按周期跳过已备份工程；手动轮次不受周期限制。
             DateTime? cycleStart = scheduled ? CurrentCycleStartUtc() : null;
-            StartRound(trigger, scheduled, cycleStart,
+            return StartRound(trigger, scheduled, cycleStart,
                 summary => HandlePending(summary == null ? null : summary.Pending), null);
         }
 
@@ -224,21 +265,21 @@ namespace TiaV17Archive.Tray
             return SchedulePlanner.LatestAnchor(DateTime.Now, tod, _settings.ScheduleCycleHours).ToUniversalTime();
         }
 
-        private void StartRound(string trigger, bool scheduled, DateTime? cycleStartUtc,
+        private bool StartRound(string trigger, bool scheduled, DateTime? cycleStartUtc,
             Action<ArchiveRoundSummary> onFinished, List<PendingProjectInfo> onlyProjects = null)
         {
             lock (_taskGate)
             {
-                if (_shutdown.IsCancellationRequested)
+                if (_shutdown.IsCancellationRequested || _exitWhenRoundCompletes || _exitAfterRound)
                 {
-                    return;
+                    return false;
                 }
 
                 if (_runningTask != null && !_runningTask.IsCompleted)
                 {
                     _log.Warn("收到" + trigger + "归档触发，但上一轮归档尚未结束，本次忽略");
                     ShowBalloon("上一轮归档尚未结束，本次触发已忽略");
-                    return;
+                    return false;
                 }
 
                 _log.Info("收到" + trigger + "归档触发");
@@ -246,14 +287,18 @@ namespace TiaV17Archive.Tray
                 ShowPreparing();
 
                 bool manual = IsManualTrigger(trigger);
+                bool pending = IsPendingTrigger(trigger);
+                bool force = manual || pending;
+                bool manualCountdown = manual || pending;
 
                 var options = new ArchiveRoundOptions
                 {
                     Trigger = trigger,
                     CycleStartUtc = cycleStartUtc,
-                    SkipAlreadyBackedUpInCycle = cycleStartUtc.HasValue,
+                    SkipAlreadyBackedUpInCycle = !force && cycleStartUtc.HasValue,
                     OnlyBackupWhenModified = _settings.OnlyBackupWhenModified,
-                    CountdownSeconds = manual ? _settings.ManualCountdownSeconds : (int?)null,
+                    Force = force,
+                    CountdownSeconds = manualCountdown ? _settings.ManualCountdownSeconds : (int?)null,
                     OnlyProjectPaths = onlyProjects == null
                         ? null
                         : onlyProjects.Where(p => p != null && !string.IsNullOrEmpty(p.ProjectPath))
@@ -262,6 +307,7 @@ namespace TiaV17Archive.Tray
                 };
 
                 _runningTask = Task.Run(() => ExecuteRound(options, onFinished));
+                return true;
             }
         }
 
@@ -274,6 +320,7 @@ namespace TiaV17Archive.Tray
                 if (summary == null)
                 {
                     ShowBalloon("归档被忽略：上一轮尚未结束");
+                    HandlePending(null);
                     return;
                 }
 
@@ -300,10 +347,18 @@ namespace TiaV17Archive.Tray
             {
                 _log.Error("归档任务异常", ex);
                 ShowBalloon("归档任务异常：" + ex.Message);
+                HandlePending(null);
             }
             finally
             {
                 ClosePreparing();
+
+                if (_exitWhenRoundCompletes)
+                {
+                    _exitWhenRoundCompletes = false;
+                    _exitAfterRound = true;
+                    try { _uiControl.BeginInvoke((Action)ExitThread); } catch { }
+                }
             }
         }
 
@@ -352,19 +407,28 @@ namespace TiaV17Archive.Tray
 
         private void HandlePending(List<PendingProjectInfo> pending)
         {
-            var filtered = new List<PendingProjectInfo>();
+            // 服务层通常已写入存储；这里对旧调用路径做一次兜底合并，避免漏记。
             if (pending != null)
             {
                 foreach (PendingProjectInfo item in pending)
                 {
-                    if (item != null && !string.IsNullOrEmpty(item.ProjectPath))
+                    if (item == null || string.IsNullOrEmpty(item.ProjectPath))
                     {
-                        filtered.Add(item);
+                        continue;
+                    }
+
+                    if (_pendingStore.Get(item.ProjectPath) == null)
+                    {
+                        _pendingStore.RecordFailure(item, "本轮", _settings.PendingRetryMinutes,
+                            item.Attempted, DateTime.UtcNow);
                     }
                 }
             }
 
-            _pendingProjects = filtered;
+            List<PendingProjectInfo> filtered = _pendingStore.Snapshot()
+                .Select(item => item.ToProjectInfo())
+                .Where(item => item != null && !string.IsNullOrEmpty(item.ProjectPath))
+                .ToList();
 
             // 必须在界面线程创建/显示窗口，否则窗口不会正常出现。
             try
@@ -400,7 +464,7 @@ namespace TiaV17Archive.Tray
                 _pendingForm.WindowState = FormWindowState.Normal;
                 _pendingForm.BringToForeground();
 
-                // 不在这里设置 _lastPendingAttempt：首次检测到"已保存"时必须立即补备。
+                // 新建 pending 的 NextRetryUtc 为空；首次检测到“已保存”时会立即补备。
                 _pendingTimer.Start();
             }
             catch (Exception ex)
@@ -420,10 +484,29 @@ namespace TiaV17Archive.Tray
             _pendingForm = new PendingBackupForm();
             _pendingForm.BackupRequested += () =>
             {
+                List<PendingProjectInfo> current = _pendingStore.Snapshot()
+                    .Select(item => item.ToProjectInfo())
+                    .Where(item => item != null && !string.IsNullOrEmpty(item.ProjectPath))
+                    .ToList();
+
+                if (current.Count == 0)
+                {
+                    StopPendingMonitor();
+                    _pendingForm.Hide();
+                    return;
+                }
+
                 StopPendingMonitor();
                 _pendingForm.SetStatus("正在执行备份…");
-                StartRound("补备-手动", false, CurrentCycleStartUtc(),
-                    summary => HandlePending(summary == null ? null : summary.Pending), _pendingProjects);
+                _pendingStore.MarkAttempt(current.Select(item => item.ProjectPath),
+                    _settings.PendingRetryMinutes, DateTime.UtcNow);
+
+                bool started = StartRound("补备-手动", false, CurrentCycleStartUtc(),
+                    summary => HandlePending(summary == null ? null : summary.Pending), current);
+                if (!started)
+                {
+                    _pendingTimer.Start();
+                }
             };
         }
 
@@ -439,32 +522,34 @@ namespace TiaV17Archive.Tray
                 return;
             }
 
-            List<PendingProjectInfo> snapshot = _pendingProjects;
+            List<PendingBackupItem> snapshot = _pendingStore.Snapshot();
 
             Task.Run(() =>
             {
                 var rows = new List<PendingRow>();
-                bool allSaved = snapshot.Count > 0;
-                bool anyFound = false;
+                var dueProjects = new List<PendingProjectInfo>();
+                DateTime nowUtc = DateTime.UtcNow;
 
-                foreach (PendingProjectInfo item in snapshot)
+                foreach (PendingBackupItem item in snapshot)
                 {
                     ProjectStateResult probe = ProjectStateProbe.TryRead(item.ProjectPath);
                     string state;
 
                     if (probe.IsModified.HasValue)
                     {
-                        anyFound = true;
                         state = probe.IsModified.Value ? "未保存" : "已保存";
-                        if (probe.IsModified.Value)
+
+                        // 每个工程独立重试时间：一个未保存工程不阻塞其他已保存工程。
+                        bool due = !probe.IsModified.Value
+                                   && (!item.NextRetryUtc.HasValue || item.NextRetryUtc.Value <= nowUtc);
+                        if (due)
                         {
-                            allSaved = false;
+                            dueProjects.Add(item.ToProjectInfo());
                         }
                     }
                     else
                     {
                         state = "未找到";
-                        allSaved = false;
                     }
 
                     rows.Add(new PendingRow
@@ -476,8 +561,7 @@ namespace TiaV17Archive.Tray
                     });
                 }
 
-                bool shouldBackup = allSaved && anyFound
-                    && (DateTime.Now - _lastPendingAttempt).TotalMinutes >= Math.Max(1, _settings.PendingRetryMinutes);
+                bool shouldBackup = dueProjects.Count > 0;
 
                 try
                 {
@@ -495,10 +579,15 @@ namespace TiaV17Archive.Tray
 
                         if (shouldBackup && !IsRoundBusy())
                         {
-                            _lastPendingAttempt = DateTime.Now;
+                            _pendingStore.MarkAttempt(dueProjects.Select(item => item.ProjectPath),
+                                _settings.PendingRetryMinutes, nowUtc);
                             StopPendingMonitor();
-                            StartRound("补备-自动", false, CurrentCycleStartUtc(),
-                                summary => HandlePending(summary == null ? null : summary.Pending), _pendingProjects);
+                            bool started = StartRound("补备-自动", false, CurrentCycleStartUtc(),
+                                summary => HandlePending(summary == null ? null : summary.Pending), dueProjects);
+                            if (!started)
+                            {
+                                _pendingTimer.Start();
+                            }
                         }
                     }));
                 }
@@ -808,6 +897,44 @@ namespace TiaV17Archive.Tray
             return trigger != null && trigger.IndexOf("手动", StringComparison.Ordinal) >= 0;
         }
 
+        private static bool IsPendingTrigger(string trigger)
+        {
+            return trigger != null && trigger.IndexOf("补备", StringComparison.Ordinal) >= 0;
+        }
+
+        private void RequestExit()
+        {
+            if (!IsRoundBusy())
+            {
+                ExitThread();
+                return;
+            }
+
+            DialogResult result = MessageBox.Show(
+                "归档正在进行。\r\n\r\n" +
+                "是：等待当前归档完成后退出\r\n" +
+                "否：立即强制退出（可能留下不完整归档包）\r\n" +
+                "取消：不退出",
+                "TIA 自动归档",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Warning);
+
+            if (result == DialogResult.Yes)
+            {
+                _exitWhenRoundCompletes = true;
+                _log.Info("用户选择等待当前归档完成后退出");
+                ShowBalloon("将在当前归档完成后退出");
+                return;
+            }
+
+            if (result == DialogResult.No)
+            {
+                _forceExit = true;
+                _log.Warn("用户选择在归档进行中强制退出，归档包可能不完整");
+                ExitThread();
+            }
+        }
+
         private void ShowBalloon(string message, ToolTipIcon icon = ToolTipIcon.Info)
         {
             // 未保存/变脏类告警改用前台提醒窗口，不再用会自动折叠的气泡。
@@ -873,6 +1000,7 @@ namespace TiaV17Archive.Tray
             try { _scheduleTimer.Stop(); _scheduleTimer.Dispose(); } catch { }
             try { _pendingTimer.Stop(); _pendingTimer.Dispose(); } catch { }
             try { _unsavedTimer.Stop(); _unsavedTimer.Dispose(); } catch { }
+            try { _maintenanceTimer.Stop(); _maintenanceTimer.Dispose(); } catch { }
             try { _shutdown.Cancel(); } catch { }
 
             Task running;
@@ -881,9 +1009,21 @@ namespace TiaV17Archive.Tray
                 running = _runningTask;
             }
 
-            if (running != null)
+            if (IsRoundBusy())
             {
-                try { running.Wait(5000); } catch { }
+                if (_forceExit)
+                {
+                    _log.Warn("强制退出：当前归档未完成，归档包可能不完整；下次启动会检查中断标记");
+                }
+                else if (_exitAfterRound)
+                {
+                    _log.Info("当前归档已结束，退出托盘");
+                }
+                else if (running != null)
+                {
+                    _log.Warn("退出时归档仍在进行，等待最多 10 秒；若超时将留下中断标记");
+                    try { running.Wait(10000); } catch { }
+                }
             }
 
             try

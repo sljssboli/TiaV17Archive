@@ -58,9 +58,25 @@ namespace TiaV17Archive.ConsoleApp
                 resolver.Config.Rules == null ? 0 : resolver.Config.Rules.Count,
                 resolver.Config.IsAutoFolderEnabled));
 
+            var pendingStore = new PendingBackupStore(AppPaths.PendingFilePath, log);
+            var interruptionMarker = new ArchiveInterruptionMarker(AppPaths.InterruptionFilePath, log);
+
+            ArchiveInterruptionData interrupted;
+            if (interruptionMarker.TryRead(out interrupted))
+            {
+                log.Warn(string.Format(
+                    "上次归档可能被中断，包可能不完整：{0}（工程 {1}，开始于 {2:yyyy-MM-dd HH:mm:ss}）",
+                    interrupted.ArchiveFilePath,
+                    string.IsNullOrEmpty(interrupted.ProjectName) ? "未知" : interrupted.ProjectName,
+                    interrupted.StartedUtc.ToLocalTime()));
+                interruptionMarker.Clear();
+            }
+
             var service = new TiaArchiveService(settings, resolver, log, alert, new ConsoleCountdown(log), new ConsoleArchiveProgress(),
                 new ArchiveStateStore(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "archive-state.json")),
-                new ProjectHistoryStore(System.IO.Path.GetDirectoryName(log.CurrentLogFilePath), log));
+                new ProjectHistoryStore(System.IO.Path.GetDirectoryName(log.CurrentLogFilePath), log),
+                pendingStore: pendingStore,
+                interruptionMarker: interruptionMarker);
 
             ArchiveRoundSummary summary = service.RunRound(new ArchiveRoundOptions
             {

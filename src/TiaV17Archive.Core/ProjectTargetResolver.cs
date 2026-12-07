@@ -192,7 +192,11 @@ namespace TiaV17Archive.Core
             return target;
         }
 
-        /// <summary>配置涉及的归档目录：默认目录、规则目录，以及自动分目录产生的子目录。</summary>
+        /// <summary>
+        /// 配置涉及的归档目录：默认目录、规则目录，以及规则里 {ProjectName}
+        /// 实际展开后产生的子目录。清理必须拿到真实目录，不能把字面量
+        /// “{ProjectName}”直接交给 Directory.Exists。
+        /// </summary>
         public List<string> AllTargetDirectories()
         {
             var result = new List<string>();
@@ -203,34 +207,76 @@ namespace TiaV17Archive.Core
                 return result;
             }
 
-            AddDistinct(result, config.Default);
+            AddDirectoryTree(result, config.Default, 2);
 
             if (config.Rules != null)
             {
                 foreach (ArchiveTargetRule rule in config.Rules)
                 {
-                    if (rule != null && rule.Enabled)
+                    if (rule == null || !rule.Enabled || string.IsNullOrWhiteSpace(rule.Target))
                     {
-                        AddDistinct(result, rule.Target);
+                        continue;
                     }
-                }
-            }
 
-            if (config.IsAutoFolderEnabled && !string.IsNullOrWhiteSpace(config.Default) && Directory.Exists(config.Default))
-            {
-                try
-                {
-                    foreach (string subDirectory in Directory.GetDirectories(config.Default))
+                    int placeholderIndex = rule.Target.IndexOf("{ProjectName}", StringComparison.OrdinalIgnoreCase);
+                    if (placeholderIndex >= 0)
                     {
-                        AddDistinct(result, subDirectory);
+                        // 只递归占位符之前的根目录，避免把整个盘符或无关目录扫一遍。
+                        string root = rule.Target.Substring(0, placeholderIndex)
+                            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        AddDirectoryTree(result, root, 4);
                     }
-                }
-                catch
-                {
+                    else
+                    {
+                        AddDirectoryTree(result, rule.Target, 1);
+                    }
                 }
             }
 
             return result;
+        }
+
+        private static void AddDirectoryTree(List<string> list, string directory, int remainingDepth)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                return;
+            }
+
+            AddDistinct(list, directory);
+
+            if (remainingDepth <= 0 || IsDriveRoot(directory) || !Directory.Exists(directory))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (string subDirectory in Directory.GetDirectories(directory))
+                {
+                    AddDirectoryTree(list, subDirectory, remainingDepth - 1);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsDriveRoot(string directory)
+        {
+            try
+            {
+                string root = Path.GetPathRoot(directory);
+                return !string.IsNullOrEmpty(root)
+                       && string.Equals(
+                           root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                           directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                           StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static void AddDistinct(List<string> list, string path)

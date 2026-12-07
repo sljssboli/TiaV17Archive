@@ -16,6 +16,7 @@ TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** �
 | [`src/TiaV17Archive.Host`](src/TiaV17Archive.Host) | 类库 | 子 AppDomain 内用反射调用 Openness（多版本隔离） |
 | [`src/TiaV17Archive.Console`](src/TiaV17Archive.Console) | 控制台 | 命令行归档与诊断（`--versions` / `--probe-attach` / `--register-openness` / `--self-check`） |
 | [`src/TiaV17Archive.Tray`](src/TiaV17Archive.Tray) | 托盘 | 常驻、菜单、定时、提醒、设置界面 |
+| [`tests/TiaV17Archive.Core.Tests`](tests/TiaV17Archive.Core.Tests) | 控制台测试 | 不依赖 TIA/Openness 的保留、目录规则、pending、状态与中断标记验证 |
 | [`docs`](docs) | 文档 | 需求、设计、计划、变更记录、成果汇总 |
 
 ## 能力概览
@@ -29,7 +30,12 @@ TIA Portal（博途）工程自动归档工具，基于 **Openness SDK + C#** �
 - **扫描与未保存提醒**：扫描周期默认 30 分钟（可在设置中修改，立即生效）；工程持续未保存超过阈值（默认 5 分钟）时气泡提醒，可开关
 - **Openness 环境自检**：托盘菜单「Openness 状态自检…」显示组件版本、组成员与登录令牌是否生效（区分"未加组"与"加组后未重新登录"，可直接点按钮提权加入组；已加组但令牌未刷新时可用「免注销刷新权限」以新登录会话重启 TIA 与托盘）、白名单与运行中的 TIA；启动时若安全组未生效会立即气泡告警，命令行可跑 `--self-check`
 - **开机自动启动**：托盘菜单勾选即写入当前用户 Run 键，可随时取消
-- **未完成提醒 + 自动补备**：前台窗口提醒保存，后台轮询检测到保存后立即补备未完成工程
+- **未完成提醒 + 自动补备**：前台窗口提醒保存，后台轮询检测到保存后立即补备未完成工程；pending 队列持久化到 `%ProgramData%\TiaV17Archive\pending-backups.json`，重启/换班后仍会提醒
+- **失败统一兜底**：目录无权限、磁盘不足、Attach 失败、归档调用失败、产物校验失败都会进入 pending，并按工程独立重试，一个未保存工程不阻塞其他已保存工程
+- **手动强制备份**：立即备份/补备轮次忽略“仅修改后备份”和去重窗口，便于变更前留基线
+- **清理安全**：每个工程至少保留最近一次成功归档；支持 `{ProjectName}` 规则目录的实际展开清理；清理独立于归档轮次，启动后和每 6 小时运行一次；可用 `CleanupDryRun` 先预演
+- **网络共享盘**：UNC 路径（`\\server\share`）用 `GetDiskFreeSpaceEx` 检查空间，不再被 `DriveInfo` 误判为磁盘失败
+- **退出保护**：归档进行中退出会提示“等待完成 / 强制退出 / 取消”；强制退出或断电会留下中断标记，下次启动提示检查不完整包
 - **修改记录**：`logs\ProjectHistory\<工程名>.csv` 记录时间、事件、修改者、归档文件等
 
 ## 构建
@@ -41,6 +47,12 @@ dotnet build .\TiaV17Archive.sln
 ```
 
 产物目录：`src\TiaV17Archive.Tray\bin\Debug\net48\`（其中 `TiaV17Archive.Host.dll` 必须一并部署）。
+
+不依赖 TIA 的核心逻辑测试：
+
+```powershell
+dotnet run --project .\tests\TiaV17Archive.Core.Tests\TiaV17Archive.Core.Tests.csproj
+```
 
 ## 打包发行版
 
