@@ -466,6 +466,7 @@ namespace TiaV17Archive.Tray
 
                 // 新建 pending 的 NextRetryUtc 为空；首次检测到“已保存”时会立即补备。
                 _pendingTimer.Start();
+                PollPending();
             }
             catch (Exception ex)
             {
@@ -533,6 +534,15 @@ namespace TiaV17Archive.Tray
                 foreach (PendingBackupItem item in snapshot)
                 {
                     ProjectStateResult probe = ProjectStateProbe.TryRead(item.ProjectPath);
+
+                    if (probe.ProjectClosed)
+                    {
+                        // 前台已关闭的工程不再需要自动补备，从队列移除后不再弹出提醒。
+                        _pendingStore.RecordSuccess(item.ProjectPath);
+                        _log.Info("工程已在前台关闭，从补备队列移除：" + item.ProjectPath);
+                        continue;
+                    }
+
                     string state;
 
                     if (probe.IsModified.HasValue)
@@ -567,7 +577,15 @@ namespace TiaV17Archive.Tray
                 {
                     _uiControl.BeginInvoke((Action)(() =>
                     {
-                        if (_pendingForm != null && !_pendingForm.IsDisposed)
+                        if (rows.Count == 0)
+                        {
+                            StopPendingMonitor();
+                            if (_pendingForm != null && !_pendingForm.IsDisposed)
+                            {
+                                _pendingForm.Hide();
+                            }
+                        }
+                        else if (_pendingForm != null && !_pendingForm.IsDisposed)
                         {
                             _pendingForm.SetRows(rows);
                             _pendingForm.SetStatus(shouldBackup

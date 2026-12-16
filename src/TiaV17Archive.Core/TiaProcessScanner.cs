@@ -12,6 +12,21 @@ namespace TiaV17Archive.Core
     {
         private const string PortalProcessName = "Siemens.Automation.Portal";
 
+        public static bool IsProcessAlive(int processId)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById(processId))
+                {
+                    return !process.HasExited;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static HashSet<int> GetRunningPortalMajorVersions()
         {
             var result = new HashSet<int>();

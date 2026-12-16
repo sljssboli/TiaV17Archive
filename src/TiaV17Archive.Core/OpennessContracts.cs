@@ -33,6 +33,9 @@ namespace TiaV17Archive.Core
         /// <summary>工程最后修改者。</summary>
         public string LastModifiedBy { get; set; }
 
+        /// <summary>Attach 后实例中没有任何已打开工程（前台工程已关闭）。</summary>
+        public bool NoOpenProject { get; set; }
+
         public string Error { get; set; }
     }
 

@@ -343,8 +343,17 @@ namespace TiaV17Archive.Core
 
             try
             {
-                if (!AttachWithRetry(host, process.Id, tag))
+                bool processClosed;
+                if (!AttachWithRetry(host, process.Id, tag, out processClosed))
                 {
+                    if (processClosed)
+                    {
+                        summary.SkippedCount++;
+                        _log.Info(tag + " TIA 实例已退出（前台工程已关闭），跳过自动归档");
+                        _pendingStore?.RecordSuccess(process.ProjectFilePath);
+                        return;
+                    }
+
                     summary.FailedCount++;
                     AddPending(summary, null, process.ProjectFilePath, version.Major, "Attach 失败", options.Trigger, false);
                     return;
@@ -353,8 +362,25 @@ namespace TiaV17Archive.Core
                 attached = true;
 
                 ProjectSnapshot snapshot = host.ReadProject();
+                if (snapshot != null && snapshot.NoOpenProject)
+                {
+                    // 工程已在前台关闭，不属于自动归档范围；清掉历史遗留的未完成记录。
+                    summary.SkippedCount++;
+                    _log.Info(tag + " 实例当前未打开任何工程（前台工程已关闭），跳过自动归档");
+                    _pendingStore?.RecordSuccess(process.ProjectFilePath);
+                    return;
+                }
+
                 if (snapshot == null || string.IsNullOrEmpty(snapshot.Name))
                 {
+                    if (!TiaProcessScanner.IsProcessAlive(process.Id))
+                    {
+                        summary.SkippedCount++;
+                        _log.Info(tag + " TIA 实例已退出（前台工程已关闭），跳过自动归档");
+                        _pendingStore?.RecordSuccess(process.ProjectFilePath);
+                        return;
+                    }
+
                     summary.FailedCount++;
                     string error = snapshot == null ? "读取工程信息失败" : snapshot.Error;
                     _log.Error(tag + " 无法读取工程信息：" + error);
@@ -610,13 +636,20 @@ namespace TiaV17Archive.Core
             }
         }
 
-        private bool AttachWithRetry(IOpennessHost host, int processId, string tag)
+        private bool AttachWithRetry(IOpennessHost host, int processId, string tag, out bool processClosed)
         {
+            processClosed = false;
             int attempts = Math.Max(1, _settings.RetryCount);
-            string lastError = null;
 
             for (int i = 1; i <= attempts; i++)
             {
+                if (!TiaProcessScanner.IsProcessAlive(processId))
+                {
+                    processClosed = true;
+                    _log.Info(tag + " TIA 实例已退出，不再是归档对象");
+                    return false;
+                }
+
                 string error = host.Attach(processId);
 
                 if (error == null)
@@ -625,7 +658,12 @@ namespace TiaV17Archive.Core
                     return true;
                 }
 
-                lastError = error;
+                if (!TiaProcessScanner.IsProcessAlive(processId))
+                {
+                    processClosed = true;
+                    _log.Info(tag + " TIA 实例已退出，不再是归档对象");
+                    return false;
+                }
 
                 if (error.StartsWith("DENIED", StringComparison.Ordinal))
                 {
@@ -649,7 +687,7 @@ namespace TiaV17Archive.Core
                 }
             }
 
-            _alert.Raise("AttachFailed", tag + " 多次 Attach 失败，跳过该实例：" + lastError);
+            _alert.Raise("AttachFailed", tag + " 多次 Attach 失败，跳过该实例");
             return false;
         }
 

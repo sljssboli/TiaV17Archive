@@ -11,6 +11,9 @@ namespace TiaV17Archive.Core
         public string LastModifiedBy { get; set; }
         public string Error { get; set; }
 
+        /// <summary>工程当前未在任何前台 TIA 实例中打开（已关闭）。</summary>
+        public bool ProjectClosed { get; set; }
+
         public bool Found
         {
             get { return string.IsNullOrEmpty(Error) || IsModified.HasValue; }
@@ -45,6 +48,9 @@ namespace TiaV17Archive.Core
 
             string wanted = Normalize(projectPath);
             System.Collections.Generic.HashSet<int> runningMajors = TiaProcessScanner.GetRunningPortalMajorVersions();
+            bool scanned = false;
+            bool inconclusive = false;
+            bool matchedClosed = false;
 
             foreach (OpennessVersion version in OpennessVersionCatalog.Discover())
             {
@@ -57,10 +63,13 @@ namespace TiaV17Archive.Core
                 try
                 {
                     host = OpennessHostLoader.Create(version);
+                    TiaProcessInfo[] processes = host.GetProcesses();
+                    scanned = true;
 
-                    foreach (TiaProcessInfo process in host.GetProcesses())
+                    foreach (TiaProcessInfo process in processes)
                     {
-                        if (string.IsNullOrEmpty(process.ProjectFilePath)
+                        if (!process.HasUserInterface
+                            || string.IsNullOrEmpty(process.ProjectFilePath)
                             || !string.Equals(Normalize(process.ProjectFilePath), wanted, StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
@@ -70,15 +79,24 @@ namespace TiaV17Archive.Core
                         if (attachError != null)
                         {
                             result.Error = attachError;
+                            inconclusive = true;
                             continue;
                         }
 
                         try
                         {
                             ProjectSnapshot snapshot = host.ReadProject();
+                            if (snapshot != null && snapshot.NoOpenProject)
+                            {
+                                matchedClosed = true;
+                                result.Error = snapshot.Error;
+                                continue;
+                            }
+
                             if (snapshot == null || string.IsNullOrEmpty(snapshot.Name))
                             {
                                 result.Error = snapshot == null ? "读取工程失败" : snapshot.Error;
+                                inconclusive = true;
                                 continue;
                             }
 
@@ -86,6 +104,7 @@ namespace TiaV17Archive.Core
                             result.LastModifiedUtc = snapshot.LastModifiedUtc;
                             result.LastModifiedBy = snapshot.LastModifiedBy;
                             result.Error = null;
+                            result.ProjectClosed = false;
                             return result;
                         }
                         finally
@@ -97,6 +116,7 @@ namespace TiaV17Archive.Core
                 catch (Exception ex)
                 {
                     result.Error = ex.Message;
+                    inconclusive = true;
                 }
                 finally
                 {
@@ -107,7 +127,19 @@ namespace TiaV17Archive.Core
                 }
             }
 
-            if (string.IsNullOrEmpty(result.Error))
+            if (!inconclusive)
+            {
+                result.ProjectClosed = true;
+                if (matchedClosed)
+                {
+                    result.Error = string.IsNullOrEmpty(result.Error) ? "工程已关闭" : result.Error;
+                }
+                else
+                {
+                    result.Error = scanned ? "工程已关闭或未在前台打开" : "未发现可探测的 TIA 安装";
+                }
+            }
+            else if (string.IsNullOrEmpty(result.Error))
             {
                 result.Error = "未找到该工程对应的运行实例";
             }

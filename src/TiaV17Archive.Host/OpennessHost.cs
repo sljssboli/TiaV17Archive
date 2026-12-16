@@ -191,7 +191,7 @@ namespace TiaV17Archive.Host
 
                 if (count == 0)
                 {
-                    return new ProjectSnapshot { Error = "实例未打开任何工程" };
+                    return new ProjectSnapshot { NoOpenProject = true, Error = "实例未打开任何工程" };
                 }
 
                 object project = LocateProject(projects, count);
