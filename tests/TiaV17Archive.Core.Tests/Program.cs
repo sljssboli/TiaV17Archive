@@ -21,6 +21,7 @@ namespace TiaV17Archive.Core.Tests
             Run("保留策略：最近一次成功归档受保护", RetentionProtectsLastSuccess);
             Run("保留策略：同名工程的 V17/V19 包分开保留", RetentionSeparatesTiaVersions);
             Run("目录规则：展开 {ProjectName} 并包含实际子目录", TargetResolverExpandsPlaceholder);
+            Run("配置导入导出：导出文件可重新读取并通过结构校验", TargetsConfigImportRoundTrip);
             Run("未完成队列：持久化、重试时间与成功后移除", PendingStorePersistsAndBacksOff);
             Run("磁盘空间：本地盘可读取；UNC 识别正确", DiskSpaceHelperReadsLocalDrive);
             Run("归档中断标记：写入、读取、清理", InterruptionMarkerRoundTrip);
@@ -147,6 +148,61 @@ namespace TiaV17Archive.Core.Tests
 
                 AssertTrue(!directories.Contains("{ProjectName}"),
                     "不能返回字面量 {ProjectName}");
+            }
+        }
+
+        private static void TargetsConfigImportRoundTrip()
+        {
+            using (var temp = new TempDirectory())
+            {
+                string backup = Path.Combine(temp.Path, "backup");
+                string exportPath = Path.Combine(temp.Path, "archive-targets.json");
+
+                var original = new ArchiveTargetsConfig { Default = backup };
+                original.Rules.Add(new ArchiveTargetRule
+                {
+                    Name = "新规则",
+                    MatchType = ArchiveTargetsConfig.MatchTypePathContains,
+                    MatchValue = "FE",
+                    Target = Path.Combine(backup, "机舱"),
+                    Enabled = true
+                });
+                original.Rules.Add(new ArchiveTargetRule
+                {
+                    Name = "按工程名分目录",
+                    MatchType = ArchiveTargetsConfig.MatchTypeAlways,
+                    MatchValue = string.Empty,
+                    Target = Path.Combine(backup, "{ProjectName}"),
+                    Enabled = true
+                });
+                original.Save(exportPath);
+
+                string error;
+                ArchiveTargetsConfig loaded = ArchiveTargetsConfig.Load(exportPath, out error);
+                AssertTrue(loaded != null, "应能读取导出的配置：" + error);
+                AssertEqual(original.Default, loaded.Default, "默认目录");
+                AssertEqual(2, loaded.Rules.Count, "规则数量");
+                AssertEqual("FE", loaded.Rules[0].MatchValue, "规则关键字");
+                AssertEqual(ArchiveTargetsConfig.MatchTypeAlways, loaded.Rules[1].MatchType, "匹配方式");
+                AssertEqual(0, loaded.ValidateSyntax().Count, "导出配置应通过结构校验");
+
+                string legacyPath = Path.Combine(temp.Path, "legacy.json");
+                string legacyJson = "{\"version\":1,\"default\":\"" + JsonPath(backup)
+                                    + "\",\"autoFolderByProjectName\":true}";
+                File.WriteAllText(legacyPath, legacyJson, new UTF8Encoding(false));
+                ArchiveTargetsConfig legacy = ArchiveTargetsConfig.Load(legacyPath, out error);
+                AssertTrue(legacy != null, "应能读取旧版配置：" + error);
+                AssertTrue(legacy.Rules.Any(rule => rule.MatchType == ArchiveTargetsConfig.MatchTypeAlways),
+                    "旧版自动分目录配置导入时应转换为 always 规则");
+
+                string missingPath = Path.Combine(temp.Path, "missing.json");
+                ArchiveTargetsConfig missing = ArchiveTargetsConfig.Load(missingPath, out error);
+                AssertTrue(missing == null && !string.IsNullOrEmpty(error), "不存在的文件应返回错误");
+
+                string invalidPath = Path.Combine(temp.Path, "invalid.json");
+                File.WriteAllText(invalidPath, "{ not json", new UTF8Encoding(false));
+                ArchiveTargetsConfig invalid = ArchiveTargetsConfig.Load(invalidPath, out error);
+                AssertTrue(invalid == null && !string.IsNullOrEmpty(error), "损坏的 JSON 应返回错误");
             }
         }
 

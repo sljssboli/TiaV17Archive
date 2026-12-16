@@ -106,57 +106,100 @@ namespace TiaV17Archive.Core
                     return created;
                 }
 
-                // 用文本方式读取，兼容记事本保存的 UTF-8 BOM，避免用户手改后配置被静默忽略。
-                string json = File.ReadAllText(filePath, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(json))
+                bool migrated;
+                ArchiveTargetsConfig config = LoadCore(filePath, fallbackDefault, out migrated, out error);
+                if (config == null)
                 {
-                    error = "配置文件内容为空：" + filePath;
                     return Fallback(fallbackDefault);
                 }
 
-                byte[] bytes = new UTF8Encoding(false).GetBytes(json);
-                using (var stream = new MemoryStream(bytes))
+                if (migrated)
                 {
-                    var serializer = new DataContractJsonSerializer(typeof(ArchiveTargetsConfig));
-                    var config = (ArchiveTargetsConfig)serializer.ReadObject(stream);
-
-                    if (config == null)
-                    {
-                        error = "配置文件内容无法解析：" + filePath;
-                        return Fallback(fallbackDefault);
-                    }
-
-                    if (config.Rules == null)
-                    {
-                        config.Rules = new List<ArchiveTargetRule>();
-                    }
-
-                    if (string.IsNullOrWhiteSpace(config.Default))
-                    {
-                        config.Default = fallbackDefault;
-                    }
-
-                    // 允许手写 JSON 时省略 enabled 字段，缺省视为启用。
-                    foreach (var rule in config.Rules)
-                    {
-                        if (string.IsNullOrWhiteSpace(rule.MatchType))
-                        {
-                            rule.MatchType = MatchTypePathContains;
-                        }
-                    }
-
-                    if (MigrateAutoFolderToRule(config))
-                    {
-                        config.Save(filePath);
-                    }
-
-                    return config;
+                    config.Save(filePath);
                 }
+
+                return config;
             }
             catch (Exception ex)
             {
                 error = "读取归档目录配置失败：" + ex.Message;
                 return Fallback(fallbackDefault);
+            }
+        }
+
+        /// <summary>只读读取配置文件；不创建、不改写源文件。失败时返回 null 并设置 error。</summary>
+        public static ArchiveTargetsConfig Load(string filePath, out string error)
+        {
+            if (!File.Exists(filePath))
+            {
+                error = "找不到配置文件：" + filePath;
+                return null;
+            }
+
+            bool migrated;
+            return LoadCore(filePath, null, out migrated, out error);
+        }
+
+        private static ArchiveTargetsConfig LoadCore(string filePath, string fallbackDefault, out bool migrated,
+            out string error)
+        {
+            migrated = false;
+            error = null;
+
+            try
+            {
+                // 用文本方式读取，兼容记事本保存的 UTF-8 BOM，避免用户手改后配置被静默忽略。
+                string json = File.ReadAllText(filePath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    error = "配置文件内容为空：" + filePath;
+                    return null;
+                }
+
+                byte[] bytes = new UTF8Encoding(false).GetBytes(json);
+                ArchiveTargetsConfig config;
+                using (var stream = new MemoryStream(bytes))
+                {
+                    var serializer = new DataContractJsonSerializer(typeof(ArchiveTargetsConfig));
+                    config = serializer.ReadObject(stream) as ArchiveTargetsConfig;
+                }
+
+                if (config == null)
+                {
+                    error = "配置文件内容无法解析：" + filePath;
+                    return null;
+                }
+
+                if (config.Rules == null)
+                {
+                    config.Rules = new List<ArchiveTargetRule>();
+                }
+                else
+                {
+                    config.Rules.RemoveAll(rule => rule == null);
+                }
+
+                if (string.IsNullOrWhiteSpace(config.Default) && fallbackDefault != null)
+                {
+                    config.Default = fallbackDefault;
+                }
+
+                // 允许手写 JSON 时省略 enabled 字段，缺省视为启用。
+                foreach (var rule in config.Rules)
+                {
+                    if (string.IsNullOrWhiteSpace(rule.MatchType))
+                    {
+                        rule.MatchType = MatchTypePathContains;
+                    }
+                }
+
+                migrated = MigrateAutoFolderToRule(config);
+                return config;
+            }
+            catch (Exception ex)
+            {
+                error = "读取归档目录配置失败：" + ex.Message;
+                return null;
             }
         }
 
@@ -171,7 +214,7 @@ namespace TiaV17Archive.Core
         /// </summary>
         private static bool MigrateAutoFolderToRule(ArchiveTargetsConfig config)
         {
-            if (!config.IsAutoFolderEnabled)
+            if (!config.IsAutoFolderEnabled || string.IsNullOrWhiteSpace(config.Default))
             {
                 return false;
             }
@@ -236,13 +279,24 @@ namespace TiaV17Archive.Core
         /// <summary>校验配置与目录可用性。返回空列表表示通过。</summary>
         public List<string> Validate()
         {
+            return Validate(true);
+        }
+
+        /// <summary>只校验配置结构（不检查目录是否存在/可写），用于导入与导出预检。</summary>
+        public List<string> ValidateSyntax()
+        {
+            return Validate(false);
+        }
+
+        private List<string> Validate(bool checkDirectories)
+        {
             var errors = new List<string>();
 
             if (string.IsNullOrWhiteSpace(Default))
             {
                 errors.Add("默认归档目录不能为空。");
             }
-            else if (!IsDirectoryUsable(Default, out string defaultError))
+            else if (checkDirectories && !IsDirectoryUsable(Default, out string defaultError))
             {
                 errors.Add("默认归档目录不可用：" + defaultError);
             }
@@ -295,7 +349,7 @@ namespace TiaV17Archive.Core
                 {
                     errors.Add(label + "：归档目录不能为空。");
                 }
-                else if (rule.Enabled && !IsDirectoryUsable(rule.Target, out string targetError))
+                else if (checkDirectories && rule.Enabled && !IsDirectoryUsable(rule.Target, out string targetError))
                 {
                     errors.Add(label + "：归档目录不可用：" + targetError);
                 }

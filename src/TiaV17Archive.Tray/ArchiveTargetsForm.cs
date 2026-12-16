@@ -149,6 +149,14 @@ namespace TiaV17Archive.Tray
             var testButton = MakeButton("测试匹配", 492, buttonTop, 100);
             testButton.Click += (s, e) => TestMatch();
 
+            var importButton = MakeButton("导入配置…", 740, buttonTop, 105);
+            importButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            importButton.Click += (s, e) => ImportConfig();
+
+            var exportButton = MakeButton("导出配置…", 855, buttonTop, 105);
+            exportButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            exportButton.Click += (s, e) => ExportConfig();
+
             _hint.Location = new Point(12, buttonTop + 38);
             _hint.Size = new Size(953, 40);
             _hint.ForeColor = Color.DimGray;
@@ -185,6 +193,8 @@ namespace TiaV17Archive.Tray
             Controls.Add(downButton);
             Controls.Add(browseTargetButton);
             Controls.Add(testButton);
+            Controls.Add(importButton);
+            Controls.Add(exportButton);
             Controls.Add(_hint);
             Controls.Add(saveButton);
             Controls.Add(cancelButton);
@@ -199,7 +209,16 @@ namespace TiaV17Archive.Tray
 
         private void LoadFromResolver()
         {
-            ArchiveTargetsConfig config = _resolver.Config;
+            PopulateConfig(_resolver.Config);
+        }
+
+        private void PopulateConfig(ArchiveTargetsConfig config)
+        {
+            if (config == null)
+            {
+                return;
+            }
+
             _defaultBox.Text = config.Default ?? string.Empty;
 
             _grid.Rows.Clear();
@@ -456,6 +475,127 @@ namespace TiaV17Archive.Tray
             {
                 MessageBox.Show(this, "测试匹配失败：" + ex.Message, "测试匹配",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void ImportConfig()
+        {
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = "导入归档目录配置";
+                dialog.Filter = "归档目录配置 (*.json)|*.json|所有文件 (*.*)|*.*";
+                dialog.CheckFileExists = true;
+                dialog.Multiselect = false;
+                dialog.RestoreDirectory = true;
+
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+
+                string error;
+                ArchiveTargetsConfig config = ArchiveTargetsConfig.Load(dialog.FileName, out error);
+                if (config == null)
+                {
+                    _log.Warn("导入归档目录配置失败：" + error);
+                    MessageBox.Show(this, "导入失败：" + (error ?? "无法读取配置文件"), "导入归档目录配置",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(config.Default)
+                    && (config.Rules == null || config.Rules.Count == 0))
+                {
+                    MessageBox.Show(this, "导入失败：文件不是有效的归档目录配置（缺少 default 和 rules）。",
+                        "导入归档目录配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                List<string> errors = config.ValidateSyntax();
+                if (errors.Count > 0)
+                {
+                    MessageBox.Show(this,
+                        "导入失败：配置未通过校验：" + Environment.NewLine
+                        + string.Join(Environment.NewLine, errors.ToArray()),
+                        "导入归档目录配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                PopulateConfig(config);
+                _hint.Text = "已导入配置：" + Path.GetFileName(dialog.FileName) + "（" + config.Rules.Count
+                             + " 条规则，默认目录 " + config.Default + "）。点击「保存」后生效。";
+                _log.Info("已导入归档目录配置到界面（尚未保存）：" + dialog.FileName + "，默认目录 " + config.Default
+                          + "，规则 " + config.Rules.Count + " 条");
+            }
+        }
+
+        private void ExportConfig()
+        {
+            ArchiveTargetsConfig config = BuildConfigFromGrid();
+
+            List<string> errors = config.ValidateSyntax();
+            if (errors.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "导出失败：配置未通过校验：" + Environment.NewLine
+                    + string.Join(Environment.NewLine, errors.ToArray()),
+                    "导出归档目录配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "导出归档目录配置";
+                dialog.Filter = "归档目录配置 (*.json)|*.json|所有文件 (*.*)|*.*";
+                dialog.DefaultExt = "json";
+                dialog.AddExtension = true;
+                dialog.FileName = "archive-targets.json";
+                dialog.OverwritePrompt = true;
+                dialog.RestoreDirectory = true;
+
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+
+                if (IsSamePath(dialog.FileName, _resolver.FilePath))
+                {
+                    MessageBox.Show(this,
+                        "不能直接覆盖当前正在使用的配置文件。\r\n请导出到其他位置，或点击「保存」应用当前配置。",
+                        "导出归档目录配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                try
+                {
+                    config.Save(dialog.FileName);
+                    _hint.Text = "已导出配置：" + dialog.FileName + "（" + config.Rules.Count + " 条规则）。";
+                    _log.Info("已导出归档目录配置：" + dialog.FileName + "，默认目录 " + config.Default
+                              + "，规则 " + config.Rules.Count + " 条");
+                    MessageBox.Show(this, "已导出配置：" + dialog.FileName, "导出归档目录配置",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    _log.Error("导出归档目录配置失败", ex);
+                    MessageBox.Show(this, "导出失败：" + ex.Message, "导出归档目录配置",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private static bool IsSamePath(string left, string right)
+        {
+            try
+            {
+                return string.Equals(
+                    Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar),
+                    Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
             }
         }
 
